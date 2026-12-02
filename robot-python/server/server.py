@@ -84,6 +84,11 @@ SETTLE_S = 0.3         # after arriving, wait up to this long for the arm to sto
 JOG_LEAD_DEG = 15.0    # a jog target may lead the arm by at most this much per joint
 JOG_HOLD_S = 1.0       # jogging and no keep-alive for this long: the console let go (or went away), stop
 JOG_EDGE_DEG = 3.0     # a continuous joint jog stops this far before the joint's limit
+LOAD_S = 0.5           # how often the joint currents are read for the console's load display (0 = off; env ROBOT_LOAD_S)
+try:
+    LOAD_S = float(os.environ.get("ROBOT_LOAD_S", LOAD_S))
+except ValueError:
+    pass
 COORD_AXES = ("x", "y", "z", "rx", "ry", "rz")  # pymycobot jog_coord ids 1..6
 GRIP_SPEED = 50
 # The gripper is a position servo: told "close", it pushes towards fully closed for as long as it is
@@ -194,6 +199,11 @@ class DemoArm:
         elbow (z), and a turn (rx / ry / rz) a wrist joint, so something visible happens; the real
         robot moves or turns the tool."""
         return self.jog_angle((2, 1, 3, 6, 5, 4)[coord_id - 1], direction if coord_id != 3 else 1 - direction, speed)
+
+    def get_servo_currents(self):
+        """Joint currents, mA (demo): a little at rest, more on the joints that are turning."""
+        self._tick()
+        return [40 + (260 if abs(b - a) > 0.05 and not limp else 0) for a, b, limp in zip(self.angles, self.target, self.limp)]
 
     def jog_angle(self, joint_id, direction, speed):
         """Continuous jog as the firmware does it: keep turning towards the joint's limit until stop()."""
@@ -417,6 +427,9 @@ class Robot:
             "gripperValue": None,
             # Every settled arrival of the latest run: target and measured angles, degrees.
             "arrivals": [],
+            # Joint currents J1..J6 in mA (pymycobot get_servo_currents, absolute values), None when the
+            # arm does not answer them. Read every LOAD_S seconds, also while moving.
+            "load": None,
         }
         self.start_lock = threading.Lock()
         self.last_seen = time.time()
@@ -433,11 +446,35 @@ class Robot:
         self.jog_edge = None        # a tool jog stopped at a joint's limit: that jog is refused until another motion
         self.grip_gen = 0           # each gripper command; a newer one cancels the older one's easing off
         threading.Thread(target=self._poll, daemon=True).start()
+        if LOAD_S > 0:
+            threading.Thread(target=self._load_loop, daemon=True).start()
 
     # -- low level ------------------------------------------------------ #
     def call(self, name, *args):
         with self.lock:
             return getattr(self.arm, name)(*args)
+
+    def _load_loop(self):
+        """The console's load display: joint currents (mA) every LOAD_S, also during a run (the serial
+        lock keeps it from cutting into a command). An arm or firmware that does not answer them is asked
+        again only every 10 s, and "load" stays None."""
+        misses = 0
+        while True:
+            time.sleep(LOAD_S if misses < 5 else 10.0)
+            if not self.state["connected"] and not self.state["demo"]:
+                self.state["load"] = None
+                continue
+            try:
+                c = self.call("get_servo_currents")
+            except Exception:
+                c = None
+            if isinstance(c, list) and len(c) >= 6 and all(isinstance(v, (int, float)) for v in c[:6]):
+                self.state["load"] = [abs(int(round(float(v)))) for v in c[:6]]
+                misses = 0
+            else:
+                misses += 1
+                if misses >= 5:
+                    self.state["load"] = None
 
     def read_angles(self):
         try:
