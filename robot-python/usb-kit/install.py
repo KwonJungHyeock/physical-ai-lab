@@ -223,9 +223,9 @@ def main(argv):
     sys.path.insert(0, dest)
     sys.dont_write_bytecode = True                # no root-owned __pycache__ in the user's folder
     import wifi as robot_wifi                     # the copy just unpacked
-    say("  로봇 핫스팟을 꺼요 (켜 두면 Wi-Fi 를 놓아주지 않아요). 핫스팟으로 SSH 접속 중이면 여기서 창이 끊겨요 — 정상이에요.")
+    say("  제조사 핫스팟을 꺼요 (켜 두면 Wi-Fi 를 놓아주지 않아요). 핫스팟으로 SSH 접속 중이면 여기서 창이 끊겨요 — 정상이에요.")
     if not robot_wifi.Wifi(False, say).retire_hotspot():
-        say("  핫스팟은 이미 꺼져 있어요. 교실 Wi-Fi 나 랜선으로만 연결해요.")
+        say("  제조사 핫스팟은 이미 꺼져 있어요.")
     ok = True
     if "--no-wifi" in args:
         say("  건너뛰었어요 (--no-wifi).")
@@ -234,11 +234,9 @@ def main(argv):
     else:
         import usb_setup                          # the copy just unpacked
         ssid, _ = usb_setup.read_config(os.path.join(KIT, "wifi.txt"))
-        if not ssid:
-            say("  wifi.txt 에 Wi-Fi 이름이 비어 있어요. PC 에서 '와이파이=' 뒤에 적어 저장한 뒤 다시 꽂으면 연결돼요.")
-        else:
-            say(f"  '{ssid}' 에 연결해요.")
-            ok, _ = usb_setup.apply(MOUNT)
+        # (no Wi-Fi name: the 연결 방식 still applies — 자동 / 로봇와이파이 turn on the robot's own Wi-Fi)
+        say(f"  '{ssid}' 에 연결해요." if ssid else "  wifi.txt 의 연결 방식대로 맞춰요 (교실 Wi-Fi 이름 없음 → 로봇 Wi-Fi).")
+        ok, _ = usb_setup.apply(MOUNT)
     subprocess.run(["systemctl", "start", "eduino-usb.service"], capture_output=True)
 
     say("\n끝났어요." if ok else "\n설치는 끝났지만 Wi-Fi 연결은 실패했어요 (위 메시지와 USB 의 결과 파일 참고).")

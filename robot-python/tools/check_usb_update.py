@@ -457,6 +457,15 @@ def main():
                 offs.append(1)
                 return None
 
+            def set_mode(self, *a):
+                pass
+
+            def status(self):
+                return {"state": "connected"}
+
+            def own_hotspot_active(self):
+                return False
+
         real_wifi, real_apply = usb_setup.wifi.Wifi, usb_setup.apply_wifi
         usb_setup.wifi.Wifi, usb_setup.apply_wifi = FakeWifi, REAL_APPLY_WIFI
         try:
@@ -500,6 +509,15 @@ def main():
 
             def classroom_mode(self, ssid, ssids=None):
                 modes.append((ssid, ssids))
+
+            def set_mode(self, *a):
+                pass
+
+            def own_hotspot_active(self):
+                return False
+
+            def hotspot_on(self):
+                return True
 
         real_wifi, real_apply = usb_setup.wifi.Wifi, usb_setup.apply_wifi
         usb_setup.wifi.Wifi, usb_setup.apply_wifi = FakeWifi, REAL_APPLY_WIFI
@@ -563,19 +581,44 @@ def main():
         finally:
             os.environ["PATH"], wifi_mod.STATE_FILE = real_path, real_state
 
-    @case("와이파이=핫스팟 from an older stick: not supported any more, says so, joins nothing")
+    @case("연결방식: 핫스팟/로봇와이파이 turns on the robot's own Wi-Fi (name, password kept); 자동 falls back to it")
     def _():
-        tried = []
+        tried, ways, ups = [], [], []
 
         class FakeWifi:
+            up = False
+            state = "disconnected"
+            offs = []
+
             def __init__(self, demo=False, log=None):
-                pass
+                self.lock = __import__("threading").Lock()
+                self.last = None
 
             def connect(self, ssid, password):
                 tried.append(ssid)
+                self.last = {"state": "failed", "error": "그 이름의 Wi-Fi 를 찾지 못했어요."}
+                return None
 
-            def hotspot(self, *a):
-                tried.append("hotspot")
+            def status(self):
+                return {"state": FakeWifi.state}
+
+            def off(self):
+                FakeWifi.offs.append(1)
+                return None
+
+            def set_mode(self, mode, hotspot=None):
+                ways.append((mode, hotspot))
+
+            def retire_hotspot(self):
+                pass
+
+            def own_hotspot_active(self):
+                return FakeWifi.up
+
+            def hotspot_on(self):
+                ups.append(1)
+                FakeWifi.up = True
+                return True
 
         real_wifi, real_apply = usb_setup.wifi.Wifi, usb_setup.apply_wifi
         usb_setup.wifi.Wifi, usb_setup.apply_wifi = FakeWifi, REAL_APPLY_WIFI
@@ -584,7 +627,49 @@ def main():
             with open(path, "w", encoding="utf-8") as f:
                 f.write("와이파이=핫스팟\r\n비밀번호=\r\n")
             ok, msg, _ = usb_setup.apply_wifi(path)
-            check(ok is False and not tried and "쓰지 않아요" in msg, f"{ok} {tried} {msg}")
+            check(ok is True and not tried and ups == [1] and ways[-1][0] == "hotspot" and "로봇 Wi-Fi" in msg, f"{ok} {tried} {ways} {msg}")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("연결방식=로봇와이파이\r\n로봇와이파이=3조 로봇\r\n로봇와이파이비밀번호=class-robot3\r\n")
+            fields = usb_setup.read_fields(path)
+            check(fields["way"] == "hotspot" and fields["own"] == {"ssid": "3조 로봇", "password": "class-robot3"}, fields)
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(ok and ways[-1] == ("hotspot", {"ssid": "3조 로봇", "password": "class-robot3"}), f"{ok} {ways}")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("로봇와이파이비밀번호=short\r\n연결방식=자동\r\n")
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(ok is False and "8~63" in msg, f"{ok} {msg}")
+            # 자동 with a classroom network that is not here: tried, then the robot's own Wi-Fi
+            FakeWifi.up = False
+            ups.clear(), tried.clear()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("연결방식=자동\r\n와이파이=SCHOOL\r\n비밀번호=school-pw1\r\n")
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(tried == ["SCHOOL"] and ups == [1] and ways[-1][0] == "auto" and "대신 로봇 Wi-Fi" in msg, f"{ok} {tried} {ups} {msg}")
+            # 공유기: tried only, no robot Wi-Fi
+            FakeWifi.up = False
+            ups.clear(), tried.clear()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("연결방식=공유기\r\n와이파이=SCHOOL\r\n비밀번호=school-pw1\r\n")
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(ok is False and tried == ["SCHOOL"] and not ups and ways[-1][0] != "router", f"{ok} {tried} {ups} {ways}")
+            # 자동, a wrong password while the robot is on its classroom network: it stays there (no robot Wi-Fi)
+            FakeWifi.up, FakeWifi.state = False, "connected"
+            ups.clear(), tried.clear()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("연결방식=자동\r\n와이파이=SCHOOL\r\n비밀번호=wrong-pw1\r\n")
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(ok is False and tried == ["SCHOOL"] and not ups, f"{ok} {tried} {ups} {msg}")
+            # the kit's template line 연결방식=자동 with 와이파이=끔 (the 로봇 설치 도구 writes only that): Wi-Fi off
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("연결방식=자동\r\n와이파이=끔\r\n")
+            ok, msg, _ = usb_setup.apply_wifi(path)
+            check(ok is True and FakeWifi.offs == [1] and not ups, f"{ok} {FakeWifi.offs} {msg}")
+            # a robot Wi-Fi name over 32 bytes, a non-ASCII password: refused before anything is changed
+            for bad in ("로봇와이파이=가나다라마바사아자차카타\r\n", "로봇와이파이비밀번호=비밀번호비밀번호\r\n"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("연결방식=로봇와이파이\r\n" + bad)
+                ok, msg, _ = usb_setup.apply_wifi(path)
+                check(ok is False and "다시 꽂아" in msg, f"{ok} {msg}")
         finally:
             usb_setup.wifi.Wifi, usb_setup.apply_wifi = real_wifi, real_apply
 

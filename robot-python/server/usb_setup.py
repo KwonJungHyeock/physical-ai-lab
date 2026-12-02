@@ -71,8 +71,19 @@ OWN_MOUNTS = "/run/eduino-usb"
 NAME_KEYS = ("이름", "와이파이", "wifi", "ssid", "name")
 PASS_KEYS = ("비밀번호", "암호", "password", "pass", "psk")
 LABEL_KEYS = ("사용자", "사용자이름", "사용자 이름", "로봇이름", "로봇 이름", "user", "label")
-HOTSPOT_WORDS = ("핫스팟", "hotspot")   # no longer: the result file says so
+HOTSPOT_WORDS = ("핫스팟", "hotspot", "로봇와이파이", "로봇 와이파이", "로봇wi-fi", "로봇 wi-fi")   # 와이파이=핫스팟: the robot's own Wi-Fi
 OFF_WORDS = ("끔", "끄기", "off")
+# 연결방식= (wifi.py MODES): 자동 = the classroom Wi-Fi, else the robot's own Wi-Fi (기본) · 공유기 = the classroom only ·
+# 로봇와이파이 = the robot's own only · 끔 = the LAN cable only
+WAY_KEYS = ("연결방식", "연결 방식", "방식", "mode", "way")
+WAY_WORDS = {
+    "auto": ("자동", "auto", "둘다", "둘 다"),
+    "router": ("공유기", "학교", "학교와이파이", "학교 와이파이", "교실", "교실와이파이", "교실 와이파이", "router", "school", "classroom"),
+    "hotspot": HOTSPOT_WORDS,
+    "off": OFF_WORDS + ("랜선",),
+}
+OWN_NAME_KEYS = ("로봇와이파이", "로봇 와이파이", "로봇와이파이이름", "로봇 와이파이 이름", "hotspot_ssid")
+OWN_PASS_KEYS = ("로봇와이파이비밀번호", "로봇 와이파이 비밀번호", "hotspot_password")
 MORE_WIFI = 4             # wifi.txt may name up to this many networks: 와이파이= … 와이파이4= (each with 비밀번호N=)
 CHECK_LABEL = "확인값"
 KIT_LABEL = "키트"
@@ -108,7 +119,7 @@ def read_fields(path):
             break
         except UnicodeDecodeError:
             continue
-    ssid = password = label = None
+    ssid = password = label = way = way_text = own_ssid = own_password = None
     more = {}                               # 2 → {"ssid", "password"}: 와이파이2= / 비밀번호2= …
     for line in text.splitlines():
         line = line.strip()
@@ -129,10 +140,18 @@ def read_fields(path):
             password = value
         elif key in LABEL_KEYS:
             label = value
+        elif key in WAY_KEYS:
+            way = next((m for m, words in WAY_WORDS.items() if value.lower() in words), None) if value else None
+            way_text = value or None
+        elif key in OWN_NAME_KEYS:
+            own_ssid = value or None
+        elif key in OWN_PASS_KEYS:
+            own_password = value or None
     # The other networks, in their order, only real names (not 핫스팟 / 끔) and not the first one again.
     others = [(n["ssid"], n["password"]) for _, n in sorted(more.items())
               if n["ssid"] and n["ssid"].lower() not in HOTSPOT_WORDS + OFF_WORDS and n["ssid"] != ssid]
-    return {"ssid": ssid, "password": password or "", "label": robot_label.clean(label or ""), "more": others}
+    return {"ssid": ssid, "password": password or "", "label": robot_label.clean(label or ""), "more": others,
+            "way": way, "way_text": way_text if way is None else None, "own": {"ssid": own_ssid, "password": own_password}}
 
 
 def fingerprint(path):
@@ -355,7 +374,8 @@ def nod():
 
 def addresses():
     """The robot's network addresses, Wi-Fi first; not the fixed one for a cable straight to a PC (lan.py)."""
-    return [ip for k, ip in lan.addresses() if k != "직결"]
+    # (not the robot's own Wi-Fi either: every robot is 10.42.0.1 there — the result file names it on its own line)
+    return [ip for k, ip in lan.addresses() if k != "직결" and ip != wifi.HOTSPOT_ADDR]
 
 
 def _wait(w):
@@ -408,17 +428,87 @@ def apply_wifi(path):
             say(f"[USB] 사용자 이름을 저장하지 못했어요: {exc}")
     label = label or robot_label.read_label()
     w = wifi.Wifi(False, say)
-    if not ssid:
-        ok, msg = None, "wifi.txt 의 '와이파이=' 가 비어 있어 Wi-Fi 는 그대로예요."
-    elif ssid.lower() in OFF_WORDS:
+    word = (ssid or "").lower()
+    # The 연결 방식: 와이파이=끔 / 핫스팟 says it (older forms and tools write only that; the kit's 연결방식=자동 line
+    # is the template's, left as it was), else as written in 연결방식=, else 자동 (both ways).
+    word_way = "hotspot" if word in HOTSPOT_WORDS else "off" if word in OFF_WORDS else None
+    way = word_way if word_way and fields["way"] in (None, "auto") else fields["way"] or word_way or "auto"
+    own = fields["own"]
+    if fields.get("way_text"):                  # a word the robot does not know: nothing is changed
+        return False, (f"연결방식={fields['way_text']} 은 모르는 말이에요. 자동 · 공유기 · 로봇와이파이 · 끔 중 하나를 적어 "
+                       "다시 꽂아 주세요."), label
+    problem = own_wifi_problem(own)
+    if problem:
+        return False, problem + " wifi.txt 를 고쳐 다시 꽂아 주세요.", label
+    if way == "off":
         err = w.off()
         ok = err is None
-        msg = "Wi-Fi 를 껐어요 (유선 LAN 으로만 연결). 다시 켜려면 와이파이= 에 교실 Wi-Fi 이름을 적어 꽂으세요." if ok else err
-    elif ssid.lower() in HOTSPOT_WORDS:
-        ok, msg = False, "로봇 핫스팟은 이제 쓰지 않아요 (켜 두면 Wi-Fi 를 놓아주지 않아요). 와이파이= 에 교실 Wi-Fi 이름이나 '끔'을 적어 주세요."
+        msg = "Wi-Fi 를 껐어요 (유선 LAN 으로만 연결). 다시 켜려면 연결방식=자동 으로 적어 꽂으세요." if ok else err
+        return ok, msg, label
+    if way != "router":
+        w.set_mode(way, own)                    # (공유기: kept only once a classroom network is joined — below)
+    if way == "hotspot":
+        w.retire_hotspot()
+        ok = w.hotspot_on()
+        c = wifi.hotspot_conf()
+        msg = (f"로봇 Wi-Fi 를 켰어요: 이름 {c['ssid']} · 비밀번호 {c['password']} · 주소 {wifi.HOTSPOT_ADDR}. PC 를 이 Wi-Fi 에 연결해요."
+               if ok else "로봇 Wi-Fi 를 켜지 못했어요. 로봇을 껐다 켠 뒤 다시 꽂아 주세요.")
+        return ok, msg, label
+    nets = [(ssid, password)] if ssid and word not in HOTSPOT_WORDS + OFF_WORDS else []
+    nets += fields["more"]
+    if way == "router" and not nets:
+        return False, "연결방식=공유기 에는 '와이파이=' 에 교실 Wi-Fi 이름이 있어야 해요. 적어서 다시 꽂아 주세요.", label
+    if nets:
+        ok, msg = join_any(w, nets)
     else:
-        ok, msg = join_any(w, [(ssid, password)] + fields["more"])
+        ok, msg = None, "wifi.txt 의 '와이파이=' 가 비어 있어 교실 Wi-Fi 는 그대로예요."
+    if way == "router":
+        if ok:
+            w.set_mode("router", own)           # joined: from now on the classroom networks only
+        else:
+            msg += " 연결 방식은 그대로예요 (로봇 Wi-Fi 가 켜져 있었다면 그대로 켜져 있어요)."
+        return ok, msg, label
+    if way == "auto" and w.own_hotspot_active():
+        w.hotspot_on()                          # a new robot Wi-Fi name or password from this stick takes at once
+    if way == "auto" and not ok:
+        # 자동: no classroom network here (or none given) — the robot's own Wi-Fi now, the classroom one when it comes.
+        try:
+            connected = (w.status().get("state") or "").startswith("connected")
+        except RuntimeError:
+            connected = False
+        # (a failed join put the robot back on its network: it stays there — the PCs on it keep the robot)
+        if not connected:
+            if w.own_hotspot_active() or w.hotspot_on():
+                c = wifi.hotspot_conf()
+                msg += f" 대신 로봇 Wi-Fi 를 켰어요: 이름 {c['ssid']} · 비밀번호 {c['password']} · 주소 {wifi.HOTSPOT_ADDR}."
+                ok = True if ok is None else ok
     return ok, msg, label
+
+
+def own_wifi_problem(own):
+    """What is wrong with the robot's own Wi-Fi name / password in wifi.txt ('' = fine): WPA2 takes 8~63 plain
+    letters (ASCII) as its password, a Wi-Fi name is 32 bytes at most."""
+    pw, name = own.get("password") or "", own.get("ssid") or ""
+    if pw and not (8 <= len(pw) <= 63 and all(32 <= ord(c) < 127 for c in pw)):
+        return "로봇와이파이비밀번호 는 영문 · 숫자 · 기호 8~63자예요."
+    if name and len(name.encode("utf-8")) > 32:
+        return "로봇와이파이 이름이 너무 길어요 (한글 10자 · 영문 32자까지)."
+    if name and any(ord(c) < 32 for c in name):
+        return "로봇와이파이 이름에 쓸 수 없는 글자가 있어요."
+    return ""
+
+
+WAY_TEXT = {"auto": "자동 (교실 Wi-Fi, 없으면 로봇 Wi-Fi)", "router": "공유기 · 학교 Wi-Fi 만", "hotspot": "로봇 Wi-Fi 만", "off": "랜선만 (Wi-Fi 끔)"}
+
+
+def own_wifi_line():
+    """The result file's line for the robot's own Wi-Fi (its name and password: the PC joins it)."""
+    way = wifi.wifi_mode()
+    if way == "off":
+        return f"연결 방식: {WAY_TEXT[way]}"
+    c = wifi.hotspot_conf()
+    own = f"로봇 Wi-Fi: 이름 {c['ssid']} · 비밀번호 {c['password']} · 주소 {wifi.HOTSPOT_ADDR}"
+    return f"연결 방식: {WAY_TEXT[way]}" + ("" if way == "router" else f"\r\n{own}")
 
 
 def join_any(w, nets):
@@ -498,6 +588,7 @@ def apply(mount, update=True, wifi_again=True, retry=True):
         f"결과: {wifi_word} — {msg}",
         *update_lines(upd),
         f"로봇 ID: {rid}   주소: {lan.describe()}",
+        own_wifi_line(),
         f"PC 브라우저: http://{ips[0]}:8080/console" if ips else "",
         "PC 프로그램: 이 USB 의 eduino/Physical AI Tool.html 을 PC 바탕화면에 복사 → 더블클릭 → 이 로봇 [열기]" if ok else "",
         "실패하면 로봇은 원래 연결로 돌아가요. wifi.txt 를 고쳐 저장하고 다시 꽂으면 다시 해요." if ok is False else "",
