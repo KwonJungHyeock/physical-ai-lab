@@ -55,6 +55,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import camera as kit_camera
 import robot_label
+import wifi
 from wifi import Wifi
 
 # --------------------------------------------------------------------------- #
@@ -990,7 +991,9 @@ YOLO = kit_camera.Yolo()
 # Shown on every console and in 로봇 찾기; `label` is the 사용자 이름 from the USB stick (robot_label.py).
 IDENTITY = {"robotId": "", "ips": [], "host": "", "label": "", "kind": "arm", "model": "myCobot 280 RDK X5",
             # the Wi-Fi it is on ('' on a cable): the PC program says so when it is not the PC's
-            "wifi": ""}
+            "wifi": "",
+            # how it is on a network: 'robot-wifi' (its own Wi-Fi, 10.42.0.1), 'wifi' (a router / the school Wi-Fi), '' (a cable)
+            "net": ""}
 FIXED_LABEL = [None]   # --name: a name given on the command line wins over the file
 IDENTITY_AT = [0.0]
 WIFI = None
@@ -1116,7 +1119,16 @@ def refresh_identity(force=False):
         return
     IDENTITY_AT[0] = time.time()
     ips = lan_ips()
-    IDENTITY.update(robotId=ips[0].rsplit(".", 1)[1] if ips else "", ips=ips, label=current_label())
+    IDENTITY.update(robotId=robot_id(ips), ips=ips, label=current_label())
+
+
+def robot_id(ips):
+    """The robot's ID as every console shows it: the last number of its address — on its own Wi-Fi (10.42.0.1, the same
+    on every robot) its tag instead (EDUINO-<tag>)."""
+    for ip in ips:
+        if ip != wifi.HOTSPOT_ADDR:
+            return ip.rsplit(".", 1)[1]
+    return wifi.robot_tag() if ips else ""
 
 
 def follow_wifi_name():
@@ -1124,9 +1136,12 @@ def follow_wifi_name():
     while True:
         try:
             st = WIFI.status()
-            IDENTITY["wifi"] = (st.get("ssid") or "") if st.get("mode") == "wifi" else ""
+            mode = st.get("mode")
+            IDENTITY["wifi"] = (st.get("ssid") or "") if mode in ("wifi", "robot-wifi") else ""
+            IDENTITY["net"] = mode if mode in ("wifi", "robot-wifi") else ""
         except Exception:
             IDENTITY["wifi"] = ""
+            IDENTITY["net"] = ""
         time.sleep(10)
 
 
@@ -1628,7 +1643,7 @@ def main():
     # Robot ID = the last number of its address: a PC on the same network reaches it from that alone.
     if args.name is not None:
         FIXED_LABEL[0] = robot_label.clean(args.name)
-    IDENTITY.update(robotId=ips[0].rsplit(".", 1)[1] if ips else "", ips=ips, host=os.uname().nodename, label=current_label())
+    IDENTITY.update(robotId=robot_id(ips), ips=ips, host=os.uname().nodename, label=current_label())
     IDENTITY_AT[0] = time.time()
     print("로봇팔 실습 콘솔 서버가 켜졌어요." + (" (데모: 가짜 팔)" if args.demo else ""))
     if IDENTITY["robotId"]:

@@ -6,12 +6,17 @@ RDK X5, the Pi and the Jetson use it). Joining a network takes the robot off
 the network it is on now, so the switch runs in the background after the
 answer has gone out, and a failure puts the previous connection back.
 
-The robot has no hotspot of its own any more: a hotspot that came on held the
-Wi-Fi chip, and the classroom network could not get it back ("device not
-ready"). The robot is reached over the classroom Wi-Fi or the LAN cable
-(lan.py), and set up from a USB stick (usb_setup.py). Every classroom
-network gets the same autoconnect priority; NetworkManager joins whichever
-is there by itself.
+Two ways onto a network, chosen by the 연결 방식 (wifi.txt 연결방식=, kept in STATE_FILE "mode"):
+  auto    (기본) the classroom networks it knows; none there after BOOT_WAIT_S, its own Wi-Fi
+          (로봇 Wi-Fi: EDUINO-xxxx at 10.42.0.1) — and while nobody is on that, it looks for the
+          classroom network again now and then
+  router  the classroom networks only (a router or the school Wi-Fi), kept asking for
+  hotspot its own Wi-Fi only
+  off     Wi-Fi off (the LAN cable only, lan.py)
+The robot's own Wi-Fi is a NetworkManager access point (HOTSPOT_CON, never joined by itself), not the
+maker's hostapd hotspot: that one held the Wi-Fi chip, and the classroom network could not get it back
+("device not ready"), so it stays retired (below). Every classroom network gets the same autoconnect
+priority; NetworkManager joins whichever is there by itself. Set up from a USB stick (usb_setup.py).
 
 The myCobot 280 RDK X5 image comes with Elephant Robotics' hotspot outside
 NetworkManager: at desktop login ~/.config/autostart/hotspot_on.desktop runs
@@ -29,10 +34,14 @@ Also a command-line tool for setting up robots one by one:
     sudo python3 wifi.py                       # where am I connected
     sudo python3 wifi.py EDUINO-LAB 비밀번호    # join the classroom router
     sudo python3 wifi.py --off                 # Wi-Fi off (a classroom on the LAN cable only, lan.py)
-    sudo python3 wifi.py --boot                # (the boot service) hotspot kept off, then the classroom Wi-Fi
+    sudo python3 wifi.py --hotspot             # the robot's own Wi-Fi only (EDUINO-xxxx, 10.42.0.1)
+    sudo python3 wifi.py --auto                # the classroom Wi-Fi, else the robot's own Wi-Fi (기본)
+    sudo python3 wifi.py --boot                # (the boot service) by the 연결 방식
 """
 
+import contextlib
 import glob
+import hashlib
 import json
 import os
 import re
@@ -42,11 +51,88 @@ import sys
 import threading
 import time
 
+try:
+    import fcntl                        # the robot (Linux); the self-test on Windows has none
+except ImportError:                     # pragma: no cover
+    fcntl = None
+
 CLASSROOM_PRIORITY = 10          # every classroom network the same (see remember)
 CONNECT_TIMEOUT_S = 45
 BOOT_WAIT_S = 120                # at power-on: how long NetworkManager may take to join by itself
                                  # (a router on the same power strip boots slower than the robot)
 RETRY_S = 90                     # no classroom network yet: ask for it again this often
+
+# The robot's own Wi-Fi (로봇 Wi-Fi): a NetworkManager access point, addresses handed out by NetworkManager.
+HOTSPOT_CON = "eduino-robot-wifi"        # its profile (autoconnect off: only boot() and hotspot_on() bring it up)
+HOTSPOT_ADDR = "10.42.0.1"               # the robot on its own Wi-Fi (the app asks here first)
+HOTSPOT_PASSWORD = "eduino1234"          # unless wifi.txt 로봇와이파이비밀번호= says another (8~63 characters)
+HOTSPOT_CHANNEL = 6                      # 2.4 GHz, allowed everywhere (the world regulatory domain too)
+AUTO_WAIT_S = 60                         # auto, power-on: the classroom network waited for this long, then the robot's own
+                                         # Wi-Fi (a slower router is still joined later: AUTO_RETRY_S)
+AUTO_RETRY_S = 180                       # auto, own Wi-Fi on and nobody on it: look for the classroom network again
+PROBE_SETTLE_S = 8                       # the robot's own Wi-Fi down: NetworkManager may join a classroom network by itself
+WATCH_S = 20                             # watch(): how often the 연결 방식 is checked again
+BACKOFF_S = (0, 60, 180, 300)            # the robot's own Wi-Fi would not come up: wait longer before the next try
+NM_RESTART_S = 600                       # NetworkManager restarted at most this often (it drops the LAN cable a moment)
+MODES = ("auto", "router", "hotspot", "off")
+LOCK_FILE = "/run/eduino-wifi.lock"      # one switch at a time across eduino-wifi, eduino-usb and the console server
+
+
+class _NetLock:
+    """A lock over every Wi-Fi switch, for this process (re-entrant: a switch may turn the robot's Wi-Fi off inside
+    it) and across processes (flock on LOCK_FILE; without /run or root — the self-test, a user-run tool — this
+    process only)."""
+
+    def __init__(self):
+        self._here = threading.RLock()
+        self._depth = 0
+        self._file = None
+
+    def acquire(self, blocking=True):
+        if not self._here.acquire(blocking):
+            return False
+        if self._depth == 0 and fcntl is not None:
+            f = None
+            for how in ("a", "r"):              # root makes it; a non-root program (the console server) only reads it
+                try:
+                    f = open(LOCK_FILE, how)
+                    break
+                except OSError:
+                    pass
+            if f is not None:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                except OSError:
+                    f.close()
+                    self._here.release()
+                    return False
+                self._file = f
+        self._depth += 1
+        return True
+
+    def release(self):
+        self._depth -= 1
+        if self._depth == 0 and self._file is not None:
+            try:
+                fcntl.flock(self._file, fcntl.LOCK_UN)
+            finally:
+                self._file.close()
+                self._file = None
+        self._here.release()
+
+
+NET_LOCK = _NetLock()
+
+
+@contextlib.contextmanager
+def net_lock(blocking=True):
+    """`with net_lock() as mine:` — mine False only when not blocking and another switch is going on."""
+    mine = NET_LOCK.acquire(blocking)
+    try:
+        yield mine
+    finally:
+        if mine:
+            NET_LOCK.release()
 
 # Elephant Robotics' own hotspot on the myCobot 280 RDK X5 image (see the module notes).
 MAKER_DIR = "/usr/local/bin/hotspot-function"
@@ -118,7 +204,7 @@ class MakerHotspot:
             subprocess.run(["systemctl", "disable", "isc-dhcp-server"], capture_output=True)
             changed = True
         unit = f"""[Unit]
-Description=Eduino: the robot's hotspot kept off, then the classroom Wi-Fi (or Wi-Fi off) (wifi.py --boot)
+Description=Eduino: the maker's hotspot kept off, then the 연결 방식 kept (classroom Wi-Fi / robot Wi-Fi / off) (wifi.py --boot)
 After=NetworkManager.service
 Wants=NetworkManager.service
 
@@ -126,6 +212,8 @@ Wants=NetworkManager.service
 # simple, not oneshot: with no classroom network yet it keeps asking for it
 Type=simple
 ExecStart={sys.executable} {os.path.join(here, "wifi.py")} --boot
+Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
@@ -152,8 +240,70 @@ def _run(cmd, timeout=20):
         return ""
 
 
+def robot_tag():
+    """Four letters for this robot: the Wi-Fi chip's MAC (its last 4 hex digits — as usb_setup.robot_name), else the
+    machine id's hash (never one value shared by several robots)."""
+    for path in sorted(glob.glob("/sys/class/net/wl*/address")) + sorted(glob.glob("/sys/class/net/e*/address")):
+        try:
+            with open(path, encoding="ascii") as f:
+                mac = f.read().strip().replace(":", "")
+            if len(mac) >= 4 and mac != "000000000000":
+                return mac[-4:].upper()
+        except OSError:
+            pass
+    try:
+        with open("/etc/machine-id", encoding="ascii") as f:
+            return hashlib.sha1(f.read().strip().encode()).hexdigest()[-4:].upper()
+    except OSError:
+        return "0000"
+
+
+def hotspot_conf(state=None):
+    """The robot's own Wi-Fi: its name (EDUINO-<tag> unless set) and password (reads only)."""
+    h = (state if state is not None else _read_state()).get("hotspot") or {}
+    ssid = (h.get("ssid") or "").strip() or f"EDUINO-{robot_tag()}"
+    password = h.get("password") or HOTSPOT_PASSWORD
+    return {"ssid": _cut_bytes(ssid, 32), "password": password}
+
+
+def keep_name(ssid):
+    """The robot's own Wi-Fi name kept in STATE_FILE the first time it is used (as root, under NET_LOCK), so it stays
+    the same at every power-on and on the USB result file even if the tag would come out otherwise."""
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return
+    state = _read_state()
+    h = state.get("hotspot") or {}
+    if not h.get("ssid"):
+        try:
+            _write_state({**state, "hotspot": {**h, "ssid": ssid}})
+        except OSError:
+            pass
+
+
+def _cut_bytes(text, n):
+    """At most n bytes of UTF-8 (a Wi-Fi name is 32 bytes), never half a letter."""
+    out = text.encode("utf-8")[:n]
+    return out.decode("utf-8", "ignore")
+
+
+def _ssids(state):
+    return [s for s in state.get("ssids") or [state.get("ssid")] if s]
+
+
+def wifi_mode(state=None):
+    """The 연결 방식 in STATE_FILE ('auto' when not set: a robot set up before it existed gets both ways)."""
+    state = state if state is not None else _read_state()
+    if state.get("off"):
+        return "off"
+    mode = state.get("mode")
+    return mode if mode in MODES else "auto"
+
+
+_NM_RESTARTED = [0.0]                   # when this program last restarted NetworkManager
+
+
 def _read_state():
-    """STATE_FILE: {"ssid", "ssids"} the classroom networks, {"off": true} Wi-Fi off, {} not set yet."""
+    """STATE_FILE: {"mode", "ssid", "ssids", "hotspot": {"ssid", "password"}}, {"off": true} Wi-Fi off, {} not set yet."""
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             state = json.load(f)
@@ -163,8 +313,13 @@ def _read_state():
 
 
 def _write_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    """Written whole or not at all (a power cut mid-write must not leave an empty file: that would read as 'auto')."""
+    tmp = STATE_FILE + ".new"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_FILE)
 
 
 class Wifi:
@@ -229,9 +384,10 @@ class Wifi:
         _run(["systemctl", "unmask", "wpa_supplicant"])
         _run(["systemctl", "enable", "wpa_supplicant"])
         _run(["systemctl", "start", "wpa_supplicant"])
+        own = self.own_hotspot_active(unknown=True)   # the robot's own Wi-Fi: NetworkManager's, never torn down here
         for path in glob.glob("/sys/class/net/*/wireless"):
             dev = path.split("/")[-2]
-            if not MakerHotspot.running():
+            if not MakerHotspot.running() and not own:
                 _run(["ip", "addr", "flush", "dev", dev])
                 if "type AP" in _run(["iw", "dev", dev, "info"]):
                     _run(["ip", "link", "set", dev, "down"])
@@ -248,7 +404,8 @@ class Wifi:
         """The Wi-Fi device once NetworkManager can use it; if it stays unavailable, NetworkManager is
         restarted once (it can miss wpa_supplicant coming back after the hotspot) and waited for again."""
         dev, state, conn = self._wait_device()
-        if state in ("unavailable", "unmanaged") and os.geteuid() == 0:
+        if state in ("unavailable", "unmanaged") and os.geteuid() == 0 and time.time() - _NM_RESTARTED[0] >= NM_RESTART_S:
+            _NM_RESTARTED[0] = time.time()
             self.log(f"[Wi-Fi] {dev} 가 아직 준비되지 않아 ({state}) 네트워크 관리자를 다시 켜요.")
             self._take_wlan()
             _run(["systemctl", "restart", "NetworkManager"], timeout=60)
@@ -277,6 +434,10 @@ class Wifi:
         again and again (the installer, the eduino-usb service and every power-on do). True when it changed something."""
         if self.demo or os.geteuid() != 0:
             return False
+        with net_lock():
+            return self._retire()
+
+    def _retire(self):
         changed = False
         if self.maker:
             if MakerHotspot.running():
@@ -286,7 +447,7 @@ class Wifi:
         try:
             for line in self._nm("-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show").splitlines():
                 name, typ, auto = (_split_terse(line) + ["", "", ""])[:3]
-                if typ in ("802-11-wireless", "wifi") and auto == "yes" and self._is_hotspot(name):
+                if typ in ("802-11-wireless", "wifi") and auto == "yes" and name != HOTSPOT_CON and self._is_hotspot(name):
                     self._nm("connection", "modify", "id", name, "connection.autoconnect", "no")
                     self.log(f"[Wi-Fi] 핫스팟 '{name}' 은 이제 저절로 켜지지 않아요.")
                     changed = True
@@ -294,58 +455,288 @@ class Wifi:
             pass
         self._take_wlan(radio=not _read_state().get("off"))
         if changed:
-            self.log("[Wi-Fi] 로봇 핫스팟을 껐어요. 이제 교실 Wi-Fi 나 랜선으로만 연결해요.")
+            self.log("[Wi-Fi] 제조사 핫스팟을 껐어요. 로봇 Wi-Fi 는 연결 방식에 따라 로봇 프로그램이 켜요.")
         return changed
 
     def boot(self):
-        """Power-on (eduino-wifi.service): the hotspot kept off, then the classroom network (or Wi-Fi off).
-        NetworkManager joins a remembered network by itself; this only asks for it again while none has come."""
-        self.retire_hotspot()
+        """Power-on (eduino-wifi.service): the maker's hotspot kept off, the classroom network waited for once, then
+        kept by the 연결 방식 for as long as the robot runs (watch). Never returns."""
+        try:
+            self.retire_hotspot()
+        except Exception as exc:                # (the maker's script may hang; the watch must still run)
+            self.log(f"[Wi-Fi] 제조사 핫스팟을 끄다가 오류 (계속해요): {exc}")
         state = _read_state()
-        if state.get("off"):
+        mode = wifi_mode(state)
+        if mode == "off":
             self._radio(False)
             self.log("[Wi-Fi] 켜짐: Wi-Fi 는 꺼 둠 (유선 LAN 으로만 연결).")
-            return
-        ssids = [s for s in state.get("ssids") or [state.get("ssid")] if s]
-        if not ssids:
-            self.log("[Wi-Fi] 켜짐: 기억한 교실 Wi-Fi 가 없어요 (USB 의 wifi.txt 를 꽂거나 랜선으로 연결).")
-            return
+        else:
+            try:
+                self._ready_device()            # the chip freed from the maker's hotspot before asking for a network
+            except RuntimeError:
+                pass
+            nets = self._known(state)
+            if nets and mode == "router":
+                self._wait_classroom(nets, BOOT_WAIT_S)
+            elif nets and mode == "auto":
+                self._wait_classroom(nets, AUTO_WAIT_S)
+        self.watch(fresh=True)
+
+    def _known(self, state):
+        """The classroom networks to look for: those the 연결 방식 keeps (STATE_FILE), else the robot's own saved Wi-Fi
+        profiles that join by themselves (a network joined by hand from the robot's desktop)."""
+        nets = _ssids(state)
+        if nets:
+            return nets
         try:
-            self._ready_device()                # the chip freed from the maker's hotspot before asking for a network
+            out = self._nm("-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show")
+        except RuntimeError:
+            return []
+        found = []
+        for line in out.splitlines():
+            name, typ, auto = (_split_terse(line) + ["", "", ""])[:3]
+            if typ in ("802-11-wireless", "wifi") and auto == "yes" and name != HOTSPOT_CON and not self._is_hotspot(name):
+                found.append(name)
+        return found
+
+    def watch(self, fresh=False):
+        """Keep the robot on a network by the 연결 방식, read again on every pass (a USB stick may change it):
+          router  the classroom networks, asked for again every RETRY_S (never the robot's own Wi-Fi)
+          hotspot the robot's own Wi-Fi up
+          auto    a classroom network if one is up; none — the robot's own Wi-Fi (right after the power-on wait, at
+                  once; later, after asking for a classroom network once); on its own Wi-Fi with nobody on it, every
+                  AUTO_RETRY_S a look for a classroom network (its own Wi-Fi is down ~10~45 s then)
+          off     the radio kept off
+        A pass is skipped while another program is switching (NET_LOCK); after a failure to bring the robot's own
+        Wi-Fi up the next tries wait longer (BACKOFF_S). An error in a pass is logged, never the end."""
+        last_ask = last_probe = time.time()
+        backoff, retry_at = 0, 0.0
+        while True:
+            if not fresh:
+                time.sleep(WATCH_S)
+            try:
+                with net_lock(blocking=False) as mine:
+                    if not mine:
+                        continue
+                    state = _read_state()
+                    mode = wifi_mode(state)
+                    if mode == "off":
+                        if self._radio_on():
+                            self.hotspot_off()
+                            self._radio(False)
+                        continue
+                    nets = self._known(state)
+                    try:
+                        _, dev_state, conn = self._device()
+                    except RuntimeError:
+                        continue
+                    up = dev_state.startswith("connected")
+                    on_own = up and conn == HOTSPOT_CON
+                    on_class = up and conn != HOTSPOT_CON
+                    now = time.time()
+                    if mode == "router":
+                        if on_own:
+                            self.hotspot_off()
+                        if not on_class and nets and now - last_ask >= RETRY_S:
+                            last_ask = now
+                            self._take_wlan()
+                            found = self._up_any(nets, 30)
+                            if found:
+                                self.log(f"[Wi-Fi] '{found}' 에 연결됐어요.")
+                        continue
+                    if mode == "auto" and on_class:
+                        backoff = 0
+                        continue
+                    if not on_own:
+                        if now < retry_at:
+                            continue
+                        if mode == "auto" and nets and not fresh and dev_state != "connecting":
+                            found = self._up_any(nets, 20)
+                            if found:
+                                self.log(f"[Wi-Fi] '{found}' 에 연결됐어요.")
+                                continue
+                        if mode == "auto" and dev_state == "connecting":
+                            continue            # NetworkManager is joining a network by itself: let it
+                        if self.hotspot_on():
+                            backoff = 0
+                        else:
+                            backoff = min(backoff + 1, len(BACKOFF_S) - 1)
+                            retry_at = time.time() + BACKOFF_S[backoff]
+                        last_probe = time.time()
+                    elif mode == "auto" and nets and now - last_probe >= AUTO_RETRY_S:
+                        last_probe = now
+                        if self.hotspot_guests():
+                            continue            # a PC is on the robot's Wi-Fi: never taken away from it
+                        if self._probe(nets):
+                            continue
+                        self.hotspot_on()
+            except Exception as exc:            # one bad pass (nmcli output, a file) never ends the watch
+                self.log(f"[Wi-Fi] 확인 중 오류 (계속해요): {exc}")
+            finally:
+                fresh = False
+
+    def _probe(self, nets):
+        """The robot's own Wi-Fi down for a look for a classroom network: NetworkManager may join one by itself (it
+        is given a few seconds), else the ones seen in a scan are asked for (all of them when the scan fails).
+        True when the robot is on a classroom network now."""
+        self.hotspot_off()
+        time.sleep(PROBE_SETTLE_S)
+        try:
+            _, dev_state, conn = self._device()
+            if dev_state.startswith("connected") and conn != HOTSPOT_CON:
+                self.log(f"[Wi-Fi] 교실 Wi-Fi '{conn}' 에 붙었어요 (로봇 Wi-Fi 끔).")
+                return True
         except RuntimeError:
             pass
-        end = time.time() + BOOT_WAIT_S
+        seen = self._visible()
+        tries = [n for n in nets if n in seen] if seen else nets
+        found = self._up_any(tries, 20) if tries else None
+        if found:
+            self.log(f"[Wi-Fi] 교실 Wi-Fi '{found}' 가 생겨서 그쪽에 붙었어요 (로봇 Wi-Fi 끔).")
+            return True
+        return False
+
+    def _visible(self):
+        """Network names in a fresh scan (none when the chip cannot scan right now)."""
+        try:
+            dev, _, _ = self._device()
+            out = self._nm("-t", "-f", "SSID", "device", "wifi", "list", "ifname", dev, "--rescan", "yes", timeout=25)
+        except RuntimeError:
+            return []
+        return [s for s in (_split_terse(line)[0] for line in out.splitlines()) if s]
+
+    def _wait_classroom(self, ssids, wait_s):
+        """Wait up to wait_s for one of the classroom networks (asked for once halfway). True once on one."""
+        end = time.time() + wait_s
         asked = False
         while True:
             try:
                 _, dev_state, conn = self._device()
                 if dev_state.startswith("connected") and conn in ssids:
                     self.log(f"[Wi-Fi] 켜짐: '{conn}' 에 연결됐어요.")
-                    return
-                if not asked and dev_state == "disconnected" and time.time() > end - BOOT_WAIT_S / 2:
+                    return True
+                if not asked and dev_state == "disconnected" and time.time() > end - wait_s / 2:
                     asked = True
-                    self._up_any(ssids, 20)
+                    with net_lock():
+                        self._up_any(ssids, 20)
             except RuntimeError:
                 pass
             if time.time() > end:
-                break
+                self.log(f"[Wi-Fi] 켜짐: {' · '.join(repr(s) for s in ssids)} 가 아직 없어요 (랜선은 그대로 쓸 수 있어요).")
+                return False
             time.sleep(2)
-        # The classroom network may come later (the router was off, or slower to start): keep asking.
-        self.log(f"[Wi-Fi] 켜짐: {' · '.join(repr(s) for s in ssids)} 가 아직 없어요. 랜선은 그대로 쓸 수 있고, Wi-Fi 는 계속 찾아요.")
-        while True:
-            time.sleep(RETRY_S)
+
+    # ---------------------------------------------------------------- the robot's own Wi-Fi
+    def own_hotspot_active(self, unknown=False):
+        """Is the robot's own Wi-Fi (HOTSPOT_CON) up now? `unknown`: the answer when NetworkManager cannot say
+        (True where a wrong False would tear the access point down)."""
+        if self.demo:
+            return self._demo_net.get("mode") == "hotspot"
+        try:
+            out = self._nm("-t", "-f", "NAME", "connection", "show", "--active")
+        except RuntimeError:
+            return unknown
+        return any(_split_terse(line)[0] == HOTSPOT_CON for line in out.splitlines())
+
+    def hotspot_on(self, ssid=None, password=None):
+        """The robot's own Wi-Fi up. Already up with the same name and password: left as it is (the PCs on it stay).
+        True when up. The name made from the robot's tag is kept in STATE_FILE (as root) the first time."""
+        if self.demo:
+            conf = hotspot_conf()
+            self._demo_net = {"ssid": ssid or conf["ssid"], "mode": "hotspot"}
+            return True
+        with net_lock():
+            conf = hotspot_conf()
+            ssid = _cut_bytes(ssid or conf["ssid"], 32)
+            password = password or conf["password"]
+            keep_name(ssid)
+            if self.own_hotspot_active():
+                try:
+                    now_ssid = self._nm("--escape", "no", "-g", "802-11-wireless.ssid", "connection", "show", "id", HOTSPOT_CON).strip()
+                    now_pw = self._nm("--escape", "no", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", "id", HOTSPOT_CON).strip()
+                    if now_ssid == ssid and now_pw == password:
+                        return True
+                except RuntimeError:
+                    pass
             try:
-                _, dev_state, conn = self._device()
-                if dev_state.startswith("connected"):
-                    self.log(f"[Wi-Fi] '{conn}' 에 연결됐어요.")
+                self._radio(True)
+                dev, _, _ = self._ready_device()
+                try:
+                    self._nm("connection", "delete", "id", HOTSPOT_CON)
+                except RuntimeError:
+                    pass
+                self._nm("connection", "add", "type", "wifi", "ifname", dev, "con-name", HOTSPOT_CON, "ssid", ssid,
+                         "802-11-wireless.mode", "ap", "802-11-wireless.band", "bg", "802-11-wireless.channel", str(HOTSPOT_CHANNEL),
+                         "802-11-wireless.powersave", "2",
+                         "ipv4.method", "shared", "ipv4.addresses", f"{HOTSPOT_ADDR}/24", "ipv6.method", "disabled",
+                         # WPA2 (AES) only: Windows and phones join it without asking about security types
+                         "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn", "wifi-sec.pairwise", "ccmp",
+                         "wifi-sec.group", "ccmp", "wifi-sec.psk", password,
+                         "connection.autoconnect", "no")
+                self._nm("--wait", "30", "connection", "up", "id", HOTSPOT_CON, timeout=45)
+                self._no_forward(dev)
+                self._said = None
+                self.log(f"[Wi-Fi] 로봇 Wi-Fi 를 켰어요: 이름 '{ssid}' · 주소 {HOTSPOT_ADDR}. PC 를 이 Wi-Fi 에 연결하세요.")
+                return True
+            except RuntimeError as exc:
+                msg = f"[Wi-Fi] 로봇 Wi-Fi 를 켜지 못했어요: {exc}"
+                if msg != getattr(self, "_said", None):     # the same failure again: not written again
+                    self._said = msg
+                    self.log(msg)
+                return False
+
+    def _no_forward(self, dev):
+        """The robot's Wi-Fi reaches the robot only: no way through it to the LAN cable's network (NetworkManager's
+        'shared' would pass it on — a school network behind a robot must not be open to anyone on its Wi-Fi)."""
+        for rule in (["-i", dev], ["-o", dev]):
+            if subprocess.run(["iptables", "-C", "FORWARD", *rule, "-j", "DROP"], capture_output=True).returncode != 0:
+                if subprocess.run(["iptables", "-I", "FORWARD", "1", *rule, "-j", "DROP"], capture_output=True).returncode != 0:
+                    self.log("[Wi-Fi] iptables 로 로봇 Wi-Fi 의 전달을 막지 못했어요 (iptables 없음?).")
                     return
-            except RuntimeError:
-                pass
-            self._take_wlan()
-            conn = self._up_any(ssids, 30)
-            if conn:
-                self.log(f"[Wi-Fi] '{conn}' 에 연결됐어요.")
-                return
+
+    def hotspot_off(self):
+        """The robot's own Wi-Fi down (its profile kept)."""
+        if self.demo:
+            if self._demo_net.get("mode") == "hotspot":
+                self._demo_net = {"ssid": None, "mode": None}
+            return
+        with net_lock():
+            if self.own_hotspot_active():
+                try:
+                    self._nm("connection", "down", "id", HOTSPOT_CON, timeout=20)
+                except RuntimeError:
+                    pass
+
+    def hotspot_guests(self):
+        """How many devices are on the robot's own Wi-Fi now (unknown — no `iw` — counts as one: never dropped)."""
+        if self.demo:
+            return 0
+        try:
+            dev, _, _ = self._device()
+        except RuntimeError:
+            return 1
+        try:
+            p = subprocess.run(["iw", "dev", dev, "station", "dump"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return 1
+        return p.stdout.count("Station ") if p.returncode == 0 else 1
+
+    def set_mode(self, mode, hotspot=None):
+        """Keep the 연결 방식 (and the robot's own Wi-Fi's name / password) for the next pass and power-on. Needs root."""
+        if self.demo or os.geteuid() != 0 or mode not in MODES:
+            return
+        with net_lock():
+            state = _read_state()
+            state.pop("off", None)
+            if mode == "off":
+                state = {"off": True}
+            else:
+                state["mode"] = mode
+            if hotspot:
+                h = {k: v for k, v in hotspot.items() if v}
+                if h:
+                    state["hotspot"] = {**(state.get("hotspot") or {}), **h}
+            _write_state(state)
 
     def _up_any(self, ssids, wait_s):
         """The first of these remembered networks that comes up (its name), else None."""
@@ -364,9 +755,17 @@ class Wifi:
         if self.demo or os.geteuid() != 0:
             return
         ssids = [ssid] + [s for s in (ssids or []) if s != ssid]
-        _write_state({"ssid": ssid, "ssids": ssids})
+        with net_lock():
+            self._keep_classroom(ssid, ssids)
         self.retire_hotspot()
         self.log(f"[Wi-Fi] 켤 때마다 {' · '.join(repr(s) for s in ssids)} 중 있는 쪽에 붙어요.")
+
+    def _keep_classroom(self, ssid, ssids):
+        old = _read_state()
+        keep = {k: old[k] for k in ("mode", "hotspot") if k in old}
+        if keep.get("mode") == "hotspot":
+            keep["mode"] = "auto"               # joined a classroom network by hand: it is kept for power-on too
+        _write_state({**keep, "ssid": ssid, "ssids": ssids})
 
     def adopt(self, conn, password):
         """A network joined by hand (the desktop's Wi-Fi menu): its profile may keep the password in the
@@ -377,6 +776,12 @@ class Wifi:
             return
         args = ["connection", "modify", "id", conn, "connection.permissions", "", "connection.autoconnect", "yes",
                 "connection.autoconnect-priority", str(CLASSROOM_PRIORITY), "802-11-wireless.powersave", "2"]
+        try:                                    # the robot is on it now: a password kept for the system already works
+            flags = self._nm("--escape", "no", "-g", "802-11-wireless-security.psk-flags", "connection", "show", "id", conn).strip()
+        except RuntimeError:
+            flags = ""
+        if flags.startswith("0"):
+            password = ""
         if password:
             args += ["802-11-wireless-security.psk", password, "802-11-wireless-security.psk-flags", "0"]
         try:
@@ -452,8 +857,10 @@ class Wifi:
             return "이미 Wi-Fi 를 바꾸는 중이에요."
         try:
             _write_state({"off": True})
-            self.retire_hotspot()
-            self._radio(False)
+            with net_lock():
+                self.hotspot_off()
+                self.retire_hotspot()
+                self._radio(False)
             self.log("[Wi-Fi] 꺼 둠: 켤 때도 Wi-Fi 를 켜지 않아요 (유선 LAN 으로만 연결).")
             self.last = {"ssid": "(Wi-Fi 끔)", "state": "ok", "error": "", "at": time.time()}
             return None
@@ -473,7 +880,11 @@ class Wifi:
             return {"device": "wlan0", "state": "off", "mode": "off", "ssid": None, "connection": None, "last": self.last}
         dev, state, conn = self._device()
         mode, ssid = self._mode(conn) if state.startswith("connected") else (None, None)
-        return {"device": dev, "state": state, "mode": mode, "ssid": ssid, "connection": conn, "last": self.last}
+        out = {"device": dev, "state": state, "mode": mode, "ssid": ssid, "connection": conn, "last": self.last,
+               "way": wifi_mode()}
+        if conn == HOTSPOT_CON:
+            out.update(mode="robot-wifi", address=HOTSPOT_ADDR, guests=self.hotspot_guests())
+        return out
 
     def scan(self):
         """Nearby networks, strongest first."""
@@ -514,6 +925,7 @@ class Wifi:
 
     # ---------------------------------------------------------------- background work
     def _switch(self, ssid, password, on_done):
+        locked = False
         try:
             time.sleep(1.5)                     # let the answer reach the browser first
             if self.demo:
@@ -522,7 +934,11 @@ class Wifi:
                 self.last.update(state="ok")
                 self.log(f"[Wi-Fi] (데모) '{ssid}' 에 연결했어요.")
                 return
+            NET_LOCK.acquire()                  # no other switch (boot watch, USB, console) in the middle of this one
+            locked = True
             self._radio(True)                   # after `--off`
+            was_own = self.own_hotspot_active()
+            self.hotspot_off()                  # the robot's own Wi-Fi gives the chip to the classroom network
             self.retire_hotspot()               # a robot not set up by the kit yet still has its hotspot on
             self._take_wlan()
             dev, state, before = self._ready_device()
@@ -532,11 +948,14 @@ class Wifi:
             # A profile made from the name and password alone, not from the scan list: right after
             # the driver reloads the robot has not scanned yet, so the classroom network is not listed.
             # "hidden" makes NetworkManager ask for that name directly instead of waiting to see it.
+            # The robot on this very network now (a password changed again): the new profile under another name,
+            # the working one replaced only once the new one is up — a wrong password leaves the robot where it was.
+            name = f"{ssid} (새로)" if before == ssid else ssid
             try:
-                self._nm("connection", "delete", "id", ssid)       # an earlier try with the same name
+                self._nm("connection", "delete", "id", name)       # an earlier try with the same name
             except RuntimeError:
                 pass
-            args = ["connection", "add", "type", "wifi", "ifname", dev, "con-name", ssid, "ssid", ssid,
+            args = ["connection", "add", "type", "wifi", "ifname", dev, "con-name", name, "ssid", ssid,
                     "802-11-wireless.hidden", "yes",
                     # no Wi-Fi power saving: a dozing robot answers 로봇 찾기 too late and is missed
                     "802-11-wireless.powersave", "2",
@@ -546,7 +965,10 @@ class Wifi:
                 args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
             try:
                 self._nm(*args)
-                self._nm("--wait", str(CONNECT_TIMEOUT_S), "connection", "up", "id", ssid, "ifname", dev, timeout=CONNECT_TIMEOUT_S + 10)
+                self._nm("--wait", str(CONNECT_TIMEOUT_S), "connection", "up", "id", name, "ifname", dev, timeout=CONNECT_TIMEOUT_S + 10)
+                if name != ssid:
+                    self._nm("connection", "delete", "id", ssid)
+                    self._nm("connection", "modify", "id", name, "connection.id", ssid)
                 self.classroom_mode(ssid)
                 self.last.update(state="ok")
                 self.log(f"[Wi-Fi] '{ssid}' 에 연결했어요. 다음부터 켜면 이 Wi-Fi 에 먼저 붙어요.")
@@ -554,10 +976,12 @@ class Wifi:
                 self.last.update(state="failed", error=str(exc))
                 self.log(f"[Wi-Fi] 연결 실패: {exc} — 원래 연결({before})로 돌아가요.")
                 try:
-                    self._nm("connection", "delete", "id", ssid)   # no half-made profile left to retry at boot
+                    self._nm("connection", "delete", "id", name)   # no half-made profile left to retry at boot
                 except RuntimeError:
                     pass
-                if before and before != "--" and before != ssid and not self._is_hotspot(before):
+                if was_own or (wifi_mode() in ("auto", "hotspot") and before in ("", "--", None)):
+                    self.hotspot_on()           # back on the robot's own Wi-Fi (the PC that asked may be on it)
+                elif before and before != "--" and not self._is_hotspot(before):
                     try:
                         self._nm("connection", "up", before, timeout=40)
                     except RuntimeError as exc2:
@@ -566,6 +990,8 @@ class Wifi:
             self.last.update(state="failed", error=str(exc))
             self.log(f"[Wi-Fi] 연결 실패: {exc}")
         finally:
+            if locked:
+                NET_LOCK.release()
             self.lock.release()
             if on_done:
                 on_done()
@@ -595,7 +1021,21 @@ def _main(argv):
         _say(err or "Wi-Fi 를 껐어요. 유선 LAN 으로 연결하세요 (PC 와 랜선 직결: 169.254.127.10).")
         return
     if len(argv) >= 2 and argv[1] == "--hotspot":
-        raise SystemExit("로봇 핫스팟은 이제 쓰지 않아요 (켜 두면 Wi-Fi 장치를 놓아주지 않아요). 교실 Wi-Fi 나 랜선으로 연결해 주세요.")
+        # the robot's own Wi-Fi only from now on (NetworkManager's, not the maker's hotspot)
+        if os.geteuid() != 0:
+            raise SystemExit(MAKER_NEEDS_ROOT)
+        w.set_mode("hotspot")
+        w.retire_hotspot()
+        ok = w.hotspot_on()
+        c = hotspot_conf()
+        _say(f"로봇 Wi-Fi: 이름 {c['ssid']} · 비밀번호 {c['password']} · 주소 {HOTSPOT_ADDR}" if ok else "로봇 Wi-Fi 를 켜지 못했어요.")
+        return
+    if len(argv) >= 2 and argv[1] == "--auto":
+        if os.geteuid() != 0:
+            raise SystemExit(MAKER_NEEDS_ROOT)
+        w.set_mode("auto")
+        _say("연결 방식: 자동 (교실 Wi-Fi, 없으면 로봇 Wi-Fi). 다음에 켤 때부터예요.")
+        return
     if len(argv) >= 2:
         err = w.connect(argv[1], argv[2] if len(argv) > 2 else "")
     else:

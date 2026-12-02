@@ -378,5 +378,8 @@ def rollback(log=_log):
 
 
 def restart_self():
-    """After the watcher's own files changed: restart eduino-usb without waiting for it (it is us)."""
+    """After the watcher's own files changed: restart eduino-usb without waiting for it (it is us) — and the power-on
+    Wi-Fi watch (eduino-wifi, wifi.py --boot), so the new wifi.py runs without a reboot (it keeps a robot Wi-Fi that
+    is up as it is)."""
+    systemctl("restart", "--no-block", "eduino-wifi.service")
     return systemctl("restart", "--no-block", SELF_SERVICE)
