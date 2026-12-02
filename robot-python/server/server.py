@@ -1760,7 +1760,7 @@ def main():
     ap.add_argument("--grip-squeeze", type=int, default=GRIP_SQUEEZE,
                     help="그리퍼가 멈춘 자리보다 이만큼(0~100 단위) 더 조여 버팀 (기본 5, 음수 = 힘 빼기 끔)")
     ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE,
-                    help="[닫기] 때 그리퍼를 이 자리(0~100)까지만 닫음 (기본 60 쪽으로 천천히 닫다가 물건에 멈추면 그 자리보다 --grip-squeeze 만큼 더 조여 버팀, 0 = 끝까지)")
+                    help="[닫기] 때 그리퍼를 이 자리(0~100)까지만 닫음 (기본 40 쪽으로 천천히 닫다가 물건에 멈추면 그 자리보다 --grip-squeeze 만큼 더 조여 버팀, 0 = 끝까지)")
     ap.add_argument("--no-registry", action="store_true", help="플랫폼에 이 로봇을 알리지 않음 (같은 학교 PC의 자동 찾기도 꺼짐)")
     ap.add_argument("--deadman", type=float, default=DEADMAN_S, help="화면 연결이 이만큼(초) 끊기면 실행 중인 로봇을 멈춤 (0 = 끔)")
     args = ap.parse_args()
