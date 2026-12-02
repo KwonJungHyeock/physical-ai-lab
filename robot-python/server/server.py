@@ -1006,6 +1006,10 @@ CROSS_ORIGIN = ("/api/state",)
 # robot-calligraphy.vercel.app: 「내 글씨를 쓰는 로봇팔」 (the 입문 과정 on a site of its own, 2026-11-24) — on every
 # robot from this kit on, so its classes need no per-robot step (before: ssh into each robot and add it to web_origins.txt).
 WEB_ORIGINS = {"https://physical-ai-lab-lake.vercel.app", "https://robot-calligraphy.vercel.app"}
+# Whole domains of the platform (2026-12 연결 간편화): https://eduinoai.kr and every https://<이름>.eduinoai.kr, so a new
+# practice site under the platform's domain needs nothing done on each robot. More: a line `https://*.<domain>` in
+# web_origins.txt.
+WEB_DOMAINS = {"eduinoai.kr"}
 # WEB_HOME: where this robot's own address sends a browser (the newest screens, connected to this robot);
 # the first line of web_origins.txt when there is one.
 WEB_HOME = "https://physical-ai-lab-lake.vercel.app"
@@ -1013,8 +1017,32 @@ _WEB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_origin
 if os.path.isfile(_WEB_FILE):
     with open(_WEB_FILE, encoding="utf-8") as _f:
         _listed = [ln.strip().rstrip("/") for ln in _f if ln.strip().startswith("https://")]
+    WEB_DOMAINS |= {ln[len("https://*."):].lower() for ln in _listed if ln.startswith("https://*.") and "/" not in ln[len("https://*."):]}
+    _listed = [ln for ln in _listed if not ln.startswith("https://*.")]
     WEB_ORIGINS |= set(_listed)
     WEB_HOME = _listed[0] if _listed else WEB_HOME
+
+
+def web_origin_ok(origin):
+    """An https web site this robot takes commands from: one listed exactly, or any page of a listed domain
+    (https only, default port, nothing after the host)."""
+    origin = (origin or "").rstrip("/")
+    if origin in WEB_ORIGINS:
+        return True
+    try:
+        parts = urllib.parse.urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not parts.hostname or port not in (None, 443) or parts.path or parts.query or parts.username:
+        return False
+    host = parts.hostname.lower()
+    return any(host == d or host.endswith("." + d) for d in WEB_DOMAINS)
+
+
+def web_list():
+    """What /api/state shows as `web`: the listed sites, then the domains as https://*.<domain>."""
+    return sorted(WEB_ORIGINS) + sorted("https://*." + d for d in WEB_DOMAINS)
 
 # http://<robot>:8080/ and /console: the web site's newest screens, driving this robot (#robot=<host:port>).
 # Only when the web site answers (the classroom has internet) and not on the robot's own screen (localhost):
@@ -1210,7 +1238,7 @@ class Handler(SimpleHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return False
-        if origin.rstrip("/") in WEB_ORIGINS:
+        if web_origin_ok(origin):
             return True
         parts = urllib.parse.urlsplit(origin)
         if parts.scheme != "http" or not parts.hostname:
@@ -1333,7 +1361,7 @@ class Handler(SimpleHTTPRequestHandler):
             state = {k: v for k, v in ROBOT.state.items() if k != "arrivals"}
             state["arrivalCount"] = len(ROBOT.state["arrivals"])
             return self.send_json({**state, **IDENTITY, "boot": BOOT_ID, "speedCap": SPEED_CAP, "age": age, "camera": CAMERA.available, "cameras": CAMERA.count,
-                                   "pump": ROBOT.pump.available, "pumpError": ROBOT.pump.error, "remote": True, "web": sorted(WEB_ORIGINS), "version": VERSION,
+                                   "pump": ROBOT.pump.available, "pumpError": ROBOT.pump.error, "remote": True, "web": web_list(), "version": VERSION,
                                    "owner": OWNER.view(ROBOT.state["running"])})
         if self.path.split("?")[0] == "/api/wifi":
             try:
