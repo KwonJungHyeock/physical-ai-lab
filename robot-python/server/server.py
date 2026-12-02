@@ -84,7 +84,9 @@ SETTLE_S = 0.3         # after arriving, wait up to this long for the arm to sto
 JOG_LEAD_DEG = 15.0    # a jog target may lead the arm by at most this much per joint
 JOG_HOLD_S = 1.0       # jogging and no keep-alive for this long: the console let go (or went away), stop
 JOG_EDGE_DEG = 3.0     # a continuous joint jog stops this far before the joint's limit
-LOAD_S = 0.5           # how often the joint currents are read for the console's load display (0 = off; env ROBOT_LOAD_S)
+LOAD_S = 0.0           # how often the joint currents are read for a load display, seconds (0 = off, the default;
+                       # env ROBOT_LOAD_S=0.5 turns it on). Off: on the test arm the values did not show a blocked
+                       # joint (2026-12-02), and each read is one more exchange on the serial line.
 try:
     LOAD_S = float(os.environ.get("ROBOT_LOAD_S", LOAD_S))
 except ValueError:
