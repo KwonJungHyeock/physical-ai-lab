@@ -103,7 +103,10 @@ GRIP_SETTLE_S = 3.0    # how long the fingers may take to stop
 # the kit's 40 mm cube and buzzed). They stop on the object; then they hold GRIP_SQUEEZE steps tighter
 # than where they stopped, whatever the object's size. 82 (an estimate of 40 mm minus ~4 mm) was too
 # weak to lift the cube on the real robot. --grip-close 0 = fully.
-GRIP_CLOSE = 60
+# 2026-12-02: 40 for the 30 mm blocks of the 세종 kit (60 left the empty gripper about 3 cm open, which read as
+# "it does not close", and gave a 30 mm block only a few steps of squeeze). Speed and easing off are unchanged,
+# so the fingers still stop on the object and then hold GRIP_SQUEEZE tighter.
+GRIP_CLOSE = 40
 GRIP_CLOSE_SPEED = 30
 # When each joint was last zero-calibrated from the console. Kept in the home folder,
 # not next to the server, so unpacking a new robot_console.zip keeps it.
