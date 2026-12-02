@@ -54,6 +54,7 @@ import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import camera as kit_camera
+import registry
 import robot_label
 import wifi
 from wifi import Wifi
@@ -1003,7 +1004,11 @@ WIFI = None
 CROSS_ORIGIN = ("/api/state",)
 # Web sites (https) whose own screens drive the arm, like the PC program on this network: the
 # platform's simulator. More can be listed, one https://… per line, in web_origins.txt beside this file.
-WEB_ORIGINS = {"https://physical-ai-lab-lake.vercel.app"}
+WEB_ORIGINS = {"https://physical-ai-lab-lake.vercel.app", "https://physical-ai-robotarm-basic.vercel.app"}
+# Whole domains of the platform (2026-12 연결 간편화): https://eduinoai.kr and every https://<이름>.eduinoai.kr, so a new
+# practice site under the platform's domain needs nothing done on each robot. More: a line `https://*.<domain>` in
+# web_origins.txt.
+WEB_DOMAINS = {"eduinoai.kr"}
 # WEB_HOME: where this robot's own address sends a browser (the newest screens, connected to this robot);
 # the first line of web_origins.txt when there is one.
 WEB_HOME = "https://physical-ai-lab-lake.vercel.app"
@@ -1011,8 +1016,32 @@ _WEB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_origin
 if os.path.isfile(_WEB_FILE):
     with open(_WEB_FILE, encoding="utf-8") as _f:
         _listed = [ln.strip().rstrip("/") for ln in _f if ln.strip().startswith("https://")]
+    WEB_DOMAINS |= {ln[len("https://*."):].lower() for ln in _listed if ln.startswith("https://*.") and "/" not in ln[len("https://*."):]}
+    _listed = [ln for ln in _listed if not ln.startswith("https://*.")]
     WEB_ORIGINS |= set(_listed)
     WEB_HOME = _listed[0] if _listed else WEB_HOME
+
+
+def web_origin_ok(origin):
+    """An https web site this robot takes commands from: one listed exactly, or any page of a listed domain
+    (https only, default port, nothing after the host)."""
+    origin = (origin or "").rstrip("/")
+    if origin in WEB_ORIGINS:
+        return True
+    try:
+        parts = urllib.parse.urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not parts.hostname or port not in (None, 443) or parts.path or parts.query or parts.username:
+        return False
+    host = parts.hostname.lower()
+    return any(host == d or host.endswith("." + d) for d in WEB_DOMAINS)
+
+
+def web_list():
+    """What /api/state shows as `web`: the listed sites, then the domains as https://*.<domain>."""
+    return sorted(WEB_ORIGINS) + sorted("https://*." + d for d in WEB_DOMAINS)
 
 # http://<robot>:8080/ and /console: the web site's newest screens, driving this robot (#robot=<host:port>).
 # Only when the web site answers (the classroom has internet) and not on the robot's own screen (localhost):
@@ -1031,6 +1060,50 @@ TO_WEB = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>�
   fetch(web + '/favicon.ico', { mode: 'no-cors', cache: 'no-store' }).then(function () { clearTimeout(t); go(); }, function () { clearTimeout(t); local(); });
 })();
 </script></body></html>
+"""
+# http://10.42.0.1:8080/setup — 와이파이 설정 화면 (2026-12 연결 간편화): a phone or PC joined to this robot's own Wi-Fi
+# (EDUINO-<번호>) picks the school Wi-Fi here, with no USB stick and no internet. Same page on any address of the robot.
+SETUP_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>로봇 와이파이 설정</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;background:#07090c;color:#e8ecf1;font-family:sans-serif;word-break:keep-all}
+main{max-width:520px;margin:0 auto;padding:24px 18px}
+h1{font-size:22px;margin:0 0 6px}p{color:#9aa4b1;line-height:1.6;font-size:15px}
+.box{background:#12161d;border:1px solid #2a313b;border-radius:12px;padding:16px;margin:14px 0}
+button,input,select{font:inherit;color:inherit}
+input,select{width:100%;box-sizing:border-box;background:#07090c;border:1px solid #2a313b;border-radius:8px;padding:11px;margin:6px 0 12px}
+button{width:100%;height:46px;border:0;border-radius:9px;background:#f67923;color:#fff;font-weight:700}
+button.ghost{background:#1d2229;margin-top:8px}
+.code{font-size:28px;letter-spacing:6px;font-weight:800;color:#f67923}
+#msg{min-height:24px;font-weight:600}
+</style></head><body><main>
+<h1>로봇 와이파이 설정</h1>
+<p>이 로봇을 학교(교실) 와이파이에 붙여요. 붙은 뒤에는 PC를 같은 와이파이에 연결하면 수업 화면이 이 로봇을 찾아요.</p>
+<div class="box"><b id="who">로봇</b><p id="now">지금 연결: 확인 중…</p>
+<p>등록 코드 (선생님 화면에서 이 로봇을 등록할 때)</p><div class="code" id="claim">——————</div></div>
+<div class="box">
+<label>와이파이 이름<select id="ssid"><option value="">찾는 중…</option></select></label>
+<input id="ssid2" placeholder="목록에 없으면 이름을 직접 적어요">
+<label>비밀번호<input id="pw" type="password" autocomplete="new-password" placeholder="없는 와이파이면 비워 둬요"></label>
+<button id="go">이 와이파이에 연결</button><button class="ghost" id="again">다시 찾기</button>
+<p id="msg"></p>
+<p>연결되면 이 로봇 와이파이(EDUINO-…)는 꺼지고 이 화면도 끊겨요. PC를 학교 와이파이에 다시 붙이세요.</p>
+</div>
+<script>
+var $=function(i){return document.getElementById(i)};
+function j(u,o){return fetch(u,o).then(function(r){return r.json()})}
+function state(){j('/api/state').then(function(s){$('who').textContent=(s.label?('로봇 '+s.label):'로봇')+' · '+(s.host||'');}).catch(function(){});
+ j('/api/wifi').then(function(w){$('now').textContent='지금 연결: '+(w.mode==='wifi'?(w.ssid+' (교실 와이파이)'):w.mode==='robot-wifi'?'로봇 와이파이':'없음');}).catch(function(){});
+ j('/api/device').then(function(d){if(d.claim)$('claim').textContent=d.claim;}).catch(function(){});}
+function scan(){$('ssid').innerHTML='<option value="">찾는 중…</option>';j('/api/wifi/scan').then(function(r){var n=(r.networks||[]);
+ $('ssid').innerHTML='<option value="">고르세요 ('+n.length+'개)</option>'+n.map(function(x){var s=typeof x==='string'?x:(x.ssid||'');return '<option>'+s.replace(/</g,'&lt;')+'</option>'}).join('');}).catch(function(){$('ssid').innerHTML='<option value="">찾지 못했어요</option>'});}
+$('again').onclick=scan;
+$('go').onclick=function(){var ssid=$('ssid2').value.trim()||$('ssid').value;if(!ssid){$('msg').textContent='와이파이를 고르거나 이름을 적어요';return}
+ $('msg').textContent='연결하는 중… (1분쯤)';fetch('/api/wifi/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:$('pw').value})})
+ .then(function(r){return r.json()}).then(function(r){$('msg').textContent=r.ok?'연결을 시작했어요. 잠시 뒤 이 화면이 끊기면 성공이에요.':('안 됐어요: '+(r.error||''))})
+ .catch(function(){$('msg').textContent='화면이 끊겼어요: 로봇이 학교 와이파이로 옮겨 간 것일 수 있어요.'});};
+state();scan();
+</script></main></body></html>
 """
 # Different on every start: a console that sees it change knows the server restarted (its run ids start over).
 BOOT_ID = os.urandom(4).hex()
@@ -1143,6 +1216,16 @@ def follow_wifi_name():
         time.sleep(10)
 
 
+def keep_identity_fresh():
+    """Addresses and name re-read every 30 s even when no screen asks (the platform reports carry them)."""
+    while True:
+        time.sleep(30)
+        try:
+            refresh_identity(True)
+        except Exception:
+            pass
+
+
 def current_label():
     return FIXED_LABEL[0] if FIXED_LABEL[0] is not None else robot_label.read_label()
 
@@ -1208,7 +1291,7 @@ class Handler(SimpleHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return False
-        if origin.rstrip("/") in WEB_ORIGINS:
+        if web_origin_ok(origin):
             return True
         parts = urllib.parse.urlsplit(origin)
         if parts.scheme != "http" or not parts.hostname:
@@ -1314,6 +1397,21 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
+        if route == "/setup":
+            body = SETUP_PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
+        if route == "/api/device":
+            # The claim code only to this robot's own screens and pages on its own network or the platform (not to
+            # 로봇 찾기 of any page): being next to the robot is what the code proves.
+            if not (self.same_origin() or self.remote_console()):
+                return self.send_json({"ok": False, "error": "이 로봇의 화면에서만 볼 수 있어요."}, 403)
+            me = registry.device()
+            return self.send_json({"ok": True, "id": me["id"], "claim": me["claim"], "registry": registry.STATUS})
         if self.path.split("?")[0] == "/api/state":
             refresh_identity()
             # Only this robot's own console keeps a run alive: another PC's 로봇 찾기 asking the
@@ -1331,7 +1429,7 @@ class Handler(SimpleHTTPRequestHandler):
             state = {k: v for k, v in ROBOT.state.items() if k != "arrivals"}
             state["arrivalCount"] = len(ROBOT.state["arrivals"])
             return self.send_json({**state, **IDENTITY, "boot": BOOT_ID, "speedCap": SPEED_CAP, "age": age, "camera": CAMERA.available, "cameras": CAMERA.count,
-                                   "pump": ROBOT.pump.available, "pumpError": ROBOT.pump.error, "remote": True, "web": sorted(WEB_ORIGINS), "version": VERSION,
+                                   "pump": ROBOT.pump.available, "pumpError": ROBOT.pump.error, "remote": True, "web": web_list(), "version": VERSION,
                                    "owner": OWNER.view(ROBOT.state["running"])})
         if self.path.split("?")[0] == "/api/wifi":
             try:
@@ -1621,6 +1719,7 @@ def main():
                     help="그리퍼가 멈춘 자리보다 이만큼(0~100 단위) 더 조여 버팀 (기본 5, 음수 = 힘 빼기 끔)")
     ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE,
                     help="[닫기] 때 그리퍼를 이 자리(0~100)까지만 닫음 (기본 60 쪽으로 천천히 닫다가 물건에 멈추면 그 자리보다 --grip-squeeze 만큼 더 조여 버팀, 0 = 끝까지)")
+    ap.add_argument("--no-registry", action="store_true", help="플랫폼에 이 로봇을 알리지 않음 (같은 학교 PC의 자동 찾기도 꺼짐)")
     ap.add_argument("--deadman", type=float, default=DEADMAN_S, help="화면 연결이 이만큼(초) 끊기면 실행 중인 로봇을 멈춤 (0 = 끔)")
     args = ap.parse_args()
     Owner.LEASE_S = max(0.5, args.owner_lease)
@@ -1643,6 +1742,11 @@ def main():
         FIXED_LABEL[0] = robot_label.clean(args.name)
     IDENTITY.update(robotId=robot_id(ips), ips=ips, host=os.uname().nodename, label=current_label())
     IDENTITY_AT[0] = time.time()
+    # 플랫폼에 알리기 (registry.py): 같은 학교 PC가 좌석 번호로 이 로봇을 찾게. --no-registry 또는 registry.txt 'off' 로 끔.
+    # (데모 팔은 registry.txt 가 있을 때만: 시험용)
+    if not args.no_registry and (not args.demo or os.path.isfile(registry._CONF)):
+        registry.start(IDENTITY, VERSION, log, args.port)
+        threading.Thread(target=keep_identity_fresh, daemon=True).start()
     print("로봇팔 실습 콘솔 서버가 켜졌어요." + (" (데모: 가짜 팔)" if args.demo else ""))
     if IDENTITY["robotId"]:
         print(f"  ★ 로봇 ID: {IDENTITY['robotId']}   (PC 화면의 [로봇 연결]에 이 번호를 넣어요. 주소 {ips[0]})")
