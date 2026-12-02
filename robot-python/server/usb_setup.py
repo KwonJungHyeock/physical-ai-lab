@@ -378,6 +378,15 @@ def addresses():
     return [ip for k, ip in lan.addresses() if k != "직결" and ip != wifi.HOTSPOT_ADDR]
 
 
+def renew_wifi_address(say):
+    """Joined but no IPv4 yet: NetworkManager asked again for the address (wifi.Wifi.renew_address)."""
+    try:
+        return wifi.Wifi(False, say).renew_address()
+    except Exception as exc:  # never lets a stick fail on this extra step
+        say(f"[USB] 주소를 다시 받지 못했어요: {exc}")
+        return False
+
+
 def _wait(w):
     while w.lock.locked():
         time.sleep(0.5)
@@ -575,6 +584,19 @@ def apply(mount, update=True, wifi_again=True, retry=True):
             if ips:
                 break
             time.sleep(1)
+        if not ips:
+            # (2026-12) Joined but no address: ask once more, then say so instead of 성공.
+            say("[USB] Wi-Fi 에 붙었지만 주소를 아직 못 받아 다시 받아 와요.")
+            if renew_wifi_address(say):
+                for _ in range(20):
+                    ips = addresses()
+                    if ips:
+                        break
+                    time.sleep(1)
+        if not ips:
+            ok = False
+            msg = (msg + " 하지만 공유기에서 주소를 받지 못했어요: 공유기의 DHCP(주소 자동 배정)가 켜져 있는지, "
+                   "접속 기기 수 제한 · MAC 차단이 없는지 확인하고 USB 를 다시 꽂아 주세요.")
     else:
         ips = addresses()
     updated = bool(upd) and upd["status"] == kit_update.UPDATED

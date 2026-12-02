@@ -388,10 +388,16 @@ class Wifi:
         for path in glob.glob("/sys/class/net/*/wireless"):
             dev = path.split("/")[-2]
             if not MakerHotspot.running() and not own:
-                _run(["ip", "addr", "flush", "dev", dev])
+                # (2026-12 연결 간편화) Only a chip the maker's hotspot left behind is wiped: still in access-point
+                # mode, or holding its 10.42.0.1. A flush every time also took away the address the classroom
+                # Wi-Fi had just handed out (NetworkManager kept saying "connected", so the USB result said
+                # 성공 with no address: 2026-12-02, two routers alike).
                 if "type AP" in _run(["iw", "dev", dev, "info"]):
+                    _run(["ip", "addr", "flush", "dev", dev])
                     _run(["ip", "link", "set", dev, "down"])
                     _run(["iw", "dev", dev, "set", "type", "managed"])
+                elif f"inet {HOTSPOT_ADDR}/" in _run(["ip", "-4", "-o", "addr", "show", "dev", dev]):
+                    _run(["ip", "addr", "del", f"{HOTSPOT_ADDR}/24", "dev", dev])
                 _run(["ip", "link", "set", dev, "up"])
             try:
                 self._nm("device", "set", dev, "managed", "yes")
@@ -399,6 +405,20 @@ class Wifi:
                 pass
         if radio:
             self._radio(True)
+
+    def renew_address(self):
+        """Wi-Fi joined but no IPv4 on it: ask NetworkManager to bring the connection up again (it asks the
+        router for an address again). Needs root; True when it asked."""
+        if self.demo or os.geteuid() != 0:
+            return False
+        try:
+            dev, state, conn = self._device()
+            if not conn or conn == "--":
+                return False
+            self._nm("--wait", "30", "connection", "up", "id", conn, "ifname", dev, timeout=40)
+            return True
+        except RuntimeError:
+            return False
 
     def _ready_device(self):
         """The Wi-Fi device once NetworkManager can use it; if it stays unavailable, NetworkManager is
