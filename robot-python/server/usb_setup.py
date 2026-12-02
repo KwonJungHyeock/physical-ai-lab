@@ -547,6 +547,35 @@ def join_any(w, nets):
     return ok, msg
 
 
+def _check_wifi_address(ok, msg, wait_s=30):
+    """'성공' only with an IPv4 address on the classroom Wi-Fi: joined but no address (DHCP late, or the
+    address taken away) → the connection is brought up once more, then waited for; still none → 실패."""
+    w = wifi.Wifi(False, say)
+    try:
+        st = w.status()
+    except RuntimeError:
+        return ok, msg
+    if st.get("mode") != "wifi" or not (st.get("state") or "").startswith("connected"):
+        return ok, msg                          # the robot's own Wi-Fi or LAN only: no classroom address to wait for
+    end = time.time() + wait_s
+    retried = False
+    while time.time() < end:
+        if w.wlan_ipv4():
+            return ok, msg
+        if not retried and time.time() > end - wait_s / 2:
+            retried = True
+            say(f"[USB] '{st.get('ssid')}' 주소를 아직 못 받아 연결을 한 번 더 올려요.")
+            try:
+                w._nm("--wait", "20", "connection", "up", "id", st.get("connection") or st.get("ssid"), timeout=30)
+            except RuntimeError:
+                pass
+        time.sleep(1)
+    if w.wlan_ipv4():
+        return ok, msg
+    return False, (f"'{st.get('ssid')}' 에는 붙었지만 주소(IPv4)를 받지 못했어요. 공유기가 주소를 나눠 주는지(DHCP) "
+                   "확인하고 다시 꽂아 주세요.")
+
+
 def apply(mount, update=True, wifi_again=True, retry=True):
     """Apply one stick: the console update from a signed kit first (update=True), then eduino/wifi.txt
     (wifi_again=False: not again when this robot already applied this very wifi.txt; retry=False:
@@ -569,12 +598,16 @@ def apply(mount, update=True, wifi_again=True, retry=True):
         joined = True
     lan.ensure(say)
     ips = []
+    no_ip = False
     if ok and joined:
         for _ in range(10):                     # the new address comes a moment after the join
             ips = addresses()
             if ips:
                 break
             time.sleep(1)
+        ok, msg = _check_wifi_address(ok, msg)
+        no_ip = ok is False
+        ips = addresses()
     else:
         ips = addresses()
     updated = bool(upd) and upd["status"] == kit_update.UPDATED
@@ -591,7 +624,7 @@ def apply(mount, update=True, wifi_again=True, retry=True):
         own_wifi_line(),
         f"PC 브라우저: http://{ips[0]}:8080/console" if ips else "",
         "PC 프로그램: 이 USB 의 eduino/Physical AI Tool.html 을 PC 바탕화면에 복사 → 더블클릭 → 이 로봇 [열기]" if ok else "",
-        "실패하면 로봇은 원래 연결로 돌아가요. wifi.txt 를 고쳐 저장하고 다시 꽂으면 다시 해요." if ok is False else "",
+        "실패하면 로봇은 원래 연결로 돌아가요. wifi.txt 를 고쳐 저장하고 다시 꽂으면 다시 해요." if ok is False and not no_ip else "",
         f"{CHECK_LABEL}: {check}" if check else "",
     ]
     try:

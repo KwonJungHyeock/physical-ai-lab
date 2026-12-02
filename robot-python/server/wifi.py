@@ -388,8 +388,14 @@ class Wifi:
         for path in glob.glob("/sys/class/net/*/wireless"):
             dev = path.split("/")[-2]
             if not MakerHotspot.running() and not own:
+                ap = "type AP" in _run(["iw", "dev", dev, "info"])
+                if not ap and self._nm_connected(dev):
+                    # Already on a classroom network (called again by classroom_mode right after a join):
+                    # its DHCP address must stay — only the hotspot's leftover 10.42.0.1 goes.
+                    _run(["ip", "addr", "del", f"{HOTSPOT_ADDR}/24", "dev", dev])
+                    continue
                 _run(["ip", "addr", "flush", "dev", dev])
-                if "type AP" in _run(["iw", "dev", dev, "info"]):
+                if ap:
                     _run(["ip", "link", "set", dev, "down"])
                     _run(["iw", "dev", dev, "set", "type", "managed"])
                 _run(["ip", "link", "set", dev, "up"])
@@ -399,6 +405,30 @@ class Wifi:
                 pass
         if radio:
             self._radio(True)
+
+    def _nm_connected(self, dev):
+        """Does NetworkManager have `dev` connected to a network now (not connecting, not the hotspot)?"""
+        try:
+            for line in self._nm("-t", "-f", "DEVICE,STATE,CONNECTION", "device").splitlines():
+                d, state, conn = (_split_terse(line) + ["", "", ""])[:3]
+                if d == dev:
+                    return state == "connected" and conn not in ("", "--", HOTSPOT_CON)
+        except RuntimeError:
+            pass
+        return False
+
+    def wlan_ipv4(self):
+        """The Wi-Fi's IPv4 addresses now (not the robot's own 10.42.0.1)."""
+        out = []
+        for path in glob.glob("/sys/class/net/*/wireless"):
+            dev = path.split("/")[-2]
+            for line in _run(["ip", "-4", "-o", "addr", "show", "dev", dev]).splitlines():
+                parts = line.split()
+                if "inet" in parts:
+                    ip = parts[parts.index("inet") + 1].split("/")[0]
+                    if ip != HOTSPOT_ADDR:
+                        out.append(ip)
+        return out
 
     def _ready_device(self):
         """The Wi-Fi device once NetworkManager can use it; if it stays unavailable, NetworkManager is
