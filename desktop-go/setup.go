@@ -450,11 +450,9 @@ func followSetup(c *ssh.Client, host string, login [2]string) error {
 		out, err := sshRun(c, "", read)
 		var exit *ssh.ExitError
 		if err != nil && !errors.As(err, &exit) {
-			if wifiStep(setupSnapshot()) {
-				setupUpdate(func(j *SetupJob) { j.State = "moved" })
-				return nil
-			}
-			// Lost before the Wi-Fi step: try to come back for a while.
+			// 2026-12-03: always try to come back first. Over the LAN cable the link stays when the robot
+			// changes Wi-Fi, so a drop there is a fault (cable touched, PC port reset), not the expected end:
+			// calling it "moved" hid installs that stopped at step 3 or 4.
 			c.Close()
 			var again *ssh.Client
 			for i := 0; i < 10 && again == nil; i++ {
@@ -462,6 +460,11 @@ func followSetup(c *ssh.Client, host string, login [2]string) error {
 				again, _ = ssh.Dial("tcp", net.JoinHostPort(host, setupPort), sshConfig(login[0], login[1]))
 			}
 			if again == nil {
+				// Only over the robot's own Wi-Fi (not the cable) does the Wi-Fi step end the connection for good.
+				if wifiStep(setupSnapshot()) && !strings.HasPrefix(host, "192.168.127.") && !strings.HasPrefix(host, "169.254.") {
+					setupUpdate(func(j *SetupJob) { j.State = "moved" })
+					return nil
+				}
 				return errors.New("설치 중에 로봇과 연결이 끊겼어요. 로봇은 혼자 설치를 이어 가요. 2분 뒤 [로봇 찾기] 로 찾아보고, 없으면 다시 설치해 주세요.")
 			}
 			c = again

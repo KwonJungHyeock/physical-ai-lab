@@ -1346,6 +1346,7 @@ class ConsoleServer(ThreadingHTTPServer):
     """A browser tab closed in the middle of a reply is normal, not an error for the terminal."""
 
     daemon_threads = True
+    request_queue_size = 128                      # a classroom of PCs searching at once (default 5 drops some)
 
     def handle_error(self, request, client_address):
         import sys

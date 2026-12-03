@@ -220,7 +220,15 @@ def main(argv):
         ssid, _ = usb_setup.read_config(os.path.join(KIT, "wifi.txt"))
         # (no Wi-Fi name: the 연결 방식 still applies — 자동 / 로봇와이파이 turn on the robot's own Wi-Fi)
         say(f"  '{ssid}' 에 연결해요." if ssid else "  wifi.txt 의 연결 방식대로 맞춰요 (교실 Wi-Fi 이름 없음 → 로봇 Wi-Fi).")
-        ok, _ = usb_setup.apply(MOUNT)
+        # 2026-12-03: a Wi-Fi fault (vendor script hanging, nmcli error) must not stop steps 3 and 4:
+        # without them the robot has no server and never reads a USB stick again.
+        try:
+            ok, _ = usb_setup.apply(MOUNT)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as e:                # includes TimeoutExpired and SystemExit from the Wi-Fi code
+            ok = False
+            say(f"  Wi-Fi 연결 중 오류가 났어요 ({type(e).__name__}: {e}). 설치는 이어서 해요.")
     step(3, "전원을 켜면 콘솔 서버가 저절로 켜지게")
     if not kind:
         kind = ask_kind()
@@ -240,6 +248,7 @@ def main(argv):
     say("  설치했어요: eduino-usb (USB 를 꽂으면 새 키트로 업데이트하고 eduino/wifi.txt 를 읽어 연결)")
 
     subprocess.run(["systemctl", "start", "eduino-usb.service"], capture_output=True)
+    os.sync()                                     # the power is often pulled right after the last line
 
     say("\n끝났어요." if ok else "\n설치는 끝났지만 Wi-Fi 연결은 실패했어요 (위 메시지와 USB 의 결과 파일 참고).")
     results = glob.glob(os.path.join(KIT, "result-*.txt"))
