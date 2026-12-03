@@ -433,6 +433,8 @@ class Robot:
             "gripper": None,
             # Where the fingers stopped after the last open or close (0 closed .. 100 open), None until known.
             "gripperValue": None,
+            # 잡은 뒤 1초: 손가락이 물건에 막혀 목표보다 벌어진 양 (클수록 모터가 세게 밀어 소리 · 열). 열면 None.
+            "gripperPush": None,
             # Every settled arrival of the latest run: target and measured angles, degrees.
             "arrivals": [],
             # Joint currents J1..J6 in mA (pymycobot get_servo_currents, absolute values), None when the
@@ -932,8 +934,10 @@ class Robot:
         finally:
             self.state.update(running=False, step=-1)
 
-    def gripper(self, open_, gripper_type=1):
-        """Open or close the gripper now (the control panel's buttons, outside a program)."""
+    def gripper(self, open_, gripper_type=1, squeeze=None):
+        """Open or close the gripper now (the control panel's buttons, outside a program).
+        `squeeze`: how many steps tighter than where the fingers stopped to hold (None = GRIP_SQUEEZE);
+        sent by the console to tune it on a real block."""
         if self.state["running"]:
             return "움직이는 중에는 따로 열고 닫을 수 없어요."
         if not self.state["connected"]:
@@ -944,11 +948,15 @@ class Robot:
             gripper_type = 1
         if gripper_type not in (1, 3, 4):
             return "알 수 없는 그리퍼 종류예요."
-        reply = self.grip(open_, gripper_type)
+        try:
+            squeeze = None if squeeze is None else max(0, min(20, int(squeeze)))
+        except (TypeError, ValueError):
+            squeeze = None
+        reply = self.grip(open_, gripper_type, squeeze)
         log(f"[그리퍼] {'열기' if open_ else '닫기'} (종류 {gripper_type}) → 응답 {reply!r}")
         return None
 
-    def grip(self, open_, gripper_type=1):
+    def grip(self, open_, gripper_type=1, squeeze=None):
         """Open or close, then ease off once the fingers have stopped (see GRIP_SQUEEZE)."""
         self.grip_gen += 1
         before = (self.state["gripper"], self.state["gripperValue"])
@@ -957,11 +965,12 @@ class Robot:
         else:
             reply = self.call("set_gripper_value", GRIP_CLOSE, GRIP_CLOSE_SPEED, gripper_type)
         self.state["gripper"] = "open" if open_ else "closed"
+        self.state["gripperPush"] = None
         if GRIP_SQUEEZE >= 0:
-            threading.Thread(target=self._ease_grip, args=(self.grip_gen, open_, gripper_type, before), daemon=True).start()
+            threading.Thread(target=self._ease_grip, args=(self.grip_gen, open_, gripper_type, before, squeeze), daemon=True).start()
         return reply
 
-    def _ease_grip(self, gen, open_, gripper_type, before):
+    def _ease_grip(self, gen, open_, gripper_type, before, squeeze=None):
         """Wait until the fingers have gone where they can and stopped, then hold them there.
         "Stopped" counts only after they moved (or were at the end, or already held there): a gripper
         slow to start reads the same for a moment, and easing off then would undo the command."""
@@ -988,7 +997,8 @@ class Robot:
                     " 힘 빼기를 건너뛰어요.")
                 return
             time.sleep(0.15)
-        hold = last if open_ else max(0, last - GRIP_SQUEEZE)
+        sq = GRIP_SQUEEZE if squeeze is None else squeeze
+        hold = last if open_ else max(0, last - sq)
         if gen != self.grip_gen:
             return
         try:
@@ -997,7 +1007,21 @@ class Robot:
             log(f"[그리퍼] 힘 빼기 실패: {exc}")
             return
         self.state["gripperValue"] = last
-        log(f"[그리퍼] {'열림' if open_ else '닫힘'}: 멈춘 자리 {last} → {hold} 에서 버티게 했어요 (모터가 계속 밀지 않게)")
+        log(f"[그리퍼] {'열림' if open_ else '닫힘'}: 멈춘 자리 {last} → {hold} 에서 버티게 했어요 (조이기 {sq})")
+        if open_:
+            return
+        time.sleep(1.0)
+        if gen != self.grip_gen:
+            return
+        try:
+            v = self.call("get_gripper_value", gripper_type)
+        except Exception:
+            v = None
+        if isinstance(v, int):
+            self.state["gripperValue"] = v
+            # 목표보다 벌어져 있으면 손가락이 물건에 막혀 모터가 그 차이만큼 계속 민다 (지지직 소리 · 발열).
+            self.state["gripperPush"] = max(0, v - hold)
+            log(f"[그리퍼] 1초 뒤 {v} (목표 {hold}, 미는 양 {max(0, v - hold)})")
 
     def hand_pose(self):
         """The arm's pose for the hand camera: get_coords and how far out the official tool point
@@ -1645,7 +1669,7 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"ok": False, "error": str(exc)}, 409)
                 return self.send_json({"ok": True})
             if route == "/api/gripper":
-                err = ROBOT.gripper(bool(body.get("open")), body.get("gripperType", 1))
+                err = ROBOT.gripper(bool(body.get("open")), body.get("gripperType", 1), body.get("squeeze"))
                 return self.send_json({"ok": err is None, "error": err}, 200 if err is None else 409)
             if route == "/api/joint":
                 try:
