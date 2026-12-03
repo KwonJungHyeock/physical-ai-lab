@@ -29,6 +29,7 @@ import urllib.request
 DEFAULT_URL = "https://physical-ai-robotarm-basic.vercel.app/api/devices/heartbeat"
 EVERY_S = int(os.environ.get("EDUINO_REGISTRY_EVERY", "60"))
 FIRST_S = 5
+EARLY_S = (5, 10, 20)                   # after power-on the Wi-Fi may come a moment later: the first reports again soon
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CONF = os.path.join(_HERE, "registry.txt")
 _ID_FILE = os.path.expanduser(os.environ.get("EDUINO_DEVICE_FILE", "~/.eduino_device.json"))
@@ -44,7 +45,7 @@ def target_url():
     try:
         with open(_CONF, encoding="utf-8") as f:
             line = f.readline().strip()
-    except OSError:
+    except (OSError, ValueError):               # (ValueError: not UTF-8 — Notepad's ANSI; the reports must not stop)
         return DEFAULT_URL
     if line.lower() == "off":
         return ""
@@ -65,14 +66,20 @@ def device():
             d = json.load(f)
         if isinstance(d.get("id"), str) and isinstance(d.get("secret"), str) and len(d["secret"]) >= 32:
             return {"id": d["id"], "secret": d["secret"], "claim": _claim(d["secret"])}
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
     d = {"id": "rb-" + secrets.token_hex(8), "secret": secrets.token_hex(24)}
     try:
+        # Written whole or not at all (2026-12-03): a power cut mid-write left an empty file, and the robot came
+        # back as a new one (a new id) with its seat lost.
         os.makedirs(os.path.dirname(_ID_FILE) or ".", exist_ok=True)
-        fd = os.open(_ID_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = _ID_FILE + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _ID_FILE)
     except OSError:
         pass  # (kept for this run only: the next start makes another id)
     return {**d, "claim": _claim(d["secret"])}
@@ -118,13 +125,19 @@ def start(identity, version, log=print, port=8080):
         time.sleep(FIRST_S)
         last_ips = None
         last_ok = None
+        early = list(EARLY_S)                   # until the first report gets through: sooner than every minute
         while True:
-            ok, err = report(identity, version)
+            try:
+                ok, err = report(identity, version)
+            except Exception as exc:            # (a broken file, anything): the reports never stop
+                ok, err = False, str(exc)[:200]
             STATUS.update(last=time.time(), ok=ok, error=err)
             if ok != last_ok:
                 log("[플랫폼] 이 로봇을 알렸어요" if ok else f"[플랫폼] 알리지 못했어요: {err}")
                 last_ok = ok
-            for _ in range(EVERY_S):
+            if ok:
+                early = []
+            for _ in range(early.pop(0) if early else EVERY_S):
                 time.sleep(1)
                 if identity.get("ips") != last_ips and last_ips is not None:
                     break

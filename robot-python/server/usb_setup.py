@@ -44,8 +44,10 @@ stranger's stick can at most move the robot to another Wi-Fi.
     sudo python3 usb_setup.py --once /media/x  # apply one stick now (also its update)
 """
 
+import email.utils
 import glob
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -82,6 +84,10 @@ WAY_WORDS = {
     "hotspot": HOTSPOT_WORDS,
     "off": OFF_WORDS + ("랜선",),
 }
+# 번호바꾸기=예: a robot that already has a name takes this stick's 사용자= (without it only a robot with no name does:
+# one stick going round 21 robots must not give them all the same name)
+RELABEL_KEYS = ("번호바꾸기", "번호 바꾸기", "이름바꾸기", "이름 바꾸기", "사용자바꾸기", "사용자 바꾸기", "relabel")
+YES_WORDS = ("예", "네", "응", "yes", "y", "true", "1", "on", "바꾸기")
 OWN_NAME_KEYS = ("로봇와이파이", "로봇 와이파이", "로봇와이파이이름", "로봇 와이파이 이름", "hotspot_ssid")
 OWN_PASS_KEYS = ("로봇와이파이비밀번호", "로봇 와이파이 비밀번호", "hotspot_password")
 MORE_WIFI = 4             # wifi.txt may name up to this many networks: 와이파이= … 와이파이4= (each with 비밀번호N=)
@@ -120,6 +126,7 @@ def read_fields(path):
         except UnicodeDecodeError:
             continue
     ssid = password = label = way = way_text = own_ssid = own_password = None
+    relabel = False
     more = {}                               # 2 → {"ssid", "password"}: 와이파이2= / 비밀번호2= …
     for line in text.splitlines():
         line = line.strip()
@@ -143,6 +150,8 @@ def read_fields(path):
         elif key in WAY_KEYS:
             way = next((m for m, words in WAY_WORDS.items() if value.lower() in words), None) if value else None
             way_text = value or None
+        elif key in RELABEL_KEYS:
+            relabel = value.lower() in YES_WORDS
         elif key in OWN_NAME_KEYS:
             own_ssid = value or None
         elif key in OWN_PASS_KEYS:
@@ -151,6 +160,7 @@ def read_fields(path):
     others = [(n["ssid"], n["password"]) for _, n in sorted(more.items())
               if n["ssid"] and n["ssid"].lower() not in HOTSPOT_WORDS + OFF_WORDS and n["ssid"] != ssid]
     return {"ssid": ssid, "password": password or "", "label": robot_label.clean(label or ""), "more": others,
+            "relabel": relabel,
             "way": way, "way_text": way_text if way is None else None, "own": {"ssid": own_ssid, "password": own_password}}
 
 
@@ -201,6 +211,43 @@ def already_applied(folder, check):
     """This robot answered this very wifi.txt before, and it worked."""
     text = _result_text(folder)
     return f"{CHECK_LABEL}: {check}" in text and "결과: 성공" in text
+
+
+def moved_away(path):
+    """(2026-12-03) This wifi.txt was applied before, but the robot is on another setting now (another stick's Wi-Fi
+    since then): True, so the same stick plugged in again brings the robot back. Only when it is plain to see —
+    the robot's kept setting (wifi.py STATE_FILE) names other networks than this wifi.txt, or it is joined to a
+    Wi-Fi this wifi.txt does not name. Anything unknown: False (as before, not applied again)."""
+    was = _MOVED.get(path)
+    if was and time.time() - was[0] < MOVED_CACHE_S:
+        return was[1]                           # (asked every few seconds while a stick stays in: nmcli not each time)
+    out = _moved_away(path)
+    _MOVED[path] = (time.time(), out)
+    return out
+
+
+MOVED_CACHE_S = 30
+_MOVED = {}
+
+
+def _moved_away(path):
+    try:
+        fields = read_fields(path)
+        word = (fields["ssid"] or "").lower()
+        names = [fields["ssid"]] if fields["ssid"] and word not in HOTSPOT_WORDS + OFF_WORDS else []
+        names += [s for s, _ in fields["more"]]
+        if not names or fields.get("way") in ("hotspot", "off") or word in HOTSPOT_WORDS + OFF_WORDS:
+            return False
+        state = wifi._read_state()
+        if state.get("off"):
+            return True
+        kept = wifi._ssids(state)
+        if kept and not set(kept) & set(names):
+            return True
+        now = wifi.Wifi(False, say).status()
+        return now.get("mode") == "wifi" and bool(now.get("ssid")) and now["ssid"] not in names
+    except Exception:
+        return False
 
 
 def tried_before(folder, kit):
@@ -429,6 +476,12 @@ def apply_wifi(path):
     """Apply one wifi.txt: (ok, message, label)."""
     fields = read_fields(path)
     ssid, password, label = fields["ssid"], fields["password"], fields["label"]
+    had = robot_label.read_label()
+    if label and had and label != had and not fields.get("relabel"):
+        # (2026-12-03) This robot has a name already: a stick that goes round the classroom does not rename it.
+        say(f"[USB] 이 로봇은 이미 이름이 있어요 ('{had}'). USB 의 사용자={label} 는 쓰지 않았어요. "
+            "바꾸려면 wifi.txt 에 번호바꾸기=예 를 적어 주세요.")
+        label = ""
     if label:                                   # the name first: it shows even if the Wi-Fi fails
         try:
             label = robot_label.write_label(label)
@@ -571,7 +624,7 @@ def apply(mount, update=True, wifi_again=True, retry=True):
     joined = False                              # the Wi-Fi was (re)applied just now
     if check is None:
         ok, msg, label = None, "이 USB 에 wifi.txt 가 없어 Wi-Fi 는 그대로예요.", robot_label.read_label()
-    elif not wifi_again and already_applied(folder, check):
+    elif not wifi_again and already_applied(folder, check) and not moved_away(path):
         ok, msg, label = True, "이 wifi.txt 는 전에 적용했어요 (Wi-Fi 그대로).", robot_label.read_label()
     else:
         ok, msg, label = apply_wifi(path)
@@ -653,6 +706,11 @@ def pending(mount, retry=True):
     except OSError:
         kit = ""
     wifi_todo = bool(check) and not already_applied(folder, check)
+    if check and not wifi_todo:
+        try:
+            wifi_todo = moved_away(kit_file(mount, CONFIG, folder))
+        except OSError:
+            pass
     update_todo = kit_update.newer(kit, kit_update.installed_version()) and (retry or not tried_before(folder, kit))
     if not (wifi_todo or update_todo):
         return None
@@ -660,6 +718,68 @@ def pending(mount, retry=True):
 
 
 # ------------------------------------------------------------------ the service
+def handle_wifi_request():
+    """(2026-12-03) The console server (not root) cannot switch the Wi-Fi on the RDK X5: its 와이파이 설정 화면
+    (http://10.42.0.1:8080/setup) leaves the chosen network in a small file (wifi.leave_request) and this service,
+    which is root, joins it — exactly as a wifi.txt would (a failure puts the robot's own Wi-Fi back)."""
+    req = wifi.take_request()
+    if not req:
+        return
+    say(f"[설정 화면] '{req['ssid']}' 에 연결해 달라는 요청을 받았어요.")
+    w = wifi.Wifi(False, say)
+    err = w.connect(req["ssid"], req["password"])
+    if err:
+        say(f"[설정 화면] 연결하지 못했어요: {err}")
+        return
+    last = _wait(w)
+    if last.get("state") == "ok":
+        say(f"[설정 화면] '{req['ssid']}' 에 연결했어요.")
+        lan.ensure(say)
+        nod()
+    else:
+        say(f"[설정 화면] 연결하지 못했어요: {last.get('error') or '알 수 없는 이유'}")
+
+
+CLOCK_HOST = "physical-ai-robotarm-basic.vercel.app"   # the platform the robot reports to (registry.py)
+CLOCK_TRIES = 30
+CLOCK_EVERY_S = 60
+CLOCK_FLOOR = 1764547200                               # 2025-12-01: an answer older than this is not believed
+
+
+def fix_clock():
+    """(2026-12-03) A robot whose clock is far in the past (no clock battery, the school blocks NTP) cannot check
+    the platform's certificate, so it never shows in the platform's list. Once it reaches the internet: when the
+    system says the clock was not set from the network and the platform's own answer (plain HTTP, its Date line)
+    is more than an hour ahead of the robot, the clock is moved forward to it. Never backwards, never when NTP
+    works. True when there is nothing more to do in this run."""
+    try:
+        synced = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        synced = ""
+    if synced == "yes":
+        return True
+    conn = http.client.HTTPConnection(CLOCK_HOST, 80, timeout=5)
+    try:
+        conn.request("HEAD", "/")
+        date = conn.getresponse().getheader("Date")
+    finally:
+        conn.close()
+    if not date:
+        return False
+    there = email.utils.parsedate_to_datetime(date).timestamp()
+    if there < CLOCK_FLOOR:
+        return False
+    if there - time.time() < 3600:
+        return True                             # right, or ahead: left alone
+    p = subprocess.run(["date", "-u", "-s", f"@{int(there)}"], capture_output=True, text=True, timeout=10)
+    if p.returncode != 0:
+        say(f"[시계] 로봇 시계를 맞추지 못했어요: {(p.stderr or p.stdout).strip()[-120:]}")
+        return True
+    say(f"[시계] 로봇 시계가 많이 늦어 인터넷 시각으로 맞췄어요: {time.strftime('%Y-%m-%d %H:%M')}")
+    return True
+
+
 def watch():
     """Handle each stick once per plug-in (again if wifi.txt changes while it is in, or it failed and is re-plugged).
 
@@ -674,7 +794,20 @@ def watch():
     own_done = set() # devices we mounted ourselves once during this plug-in
     first_seen = {}  # device -> when it appeared unmounted
     at_start = set(usb_partitions())   # in since power-on
+    clock_left, clock_at = CLOCK_TRIES, 0.0
     while True:
+        try:
+            handle_wifi_request()               # from the 와이파이 설정 화면 (the server is not root)
+        except Exception as exc:                # never stops the stick watch
+            say(f"[설정 화면] 요청을 처리하지 못했어요: {exc}")
+        if clock_left > 0 and time.time() - clock_at >= CLOCK_EVERY_S:
+            clock_at = time.time()
+            try:
+                clock_left = 0 if fix_clock() else clock_left - 1
+            except Exception:                   # no internet yet: asked again later
+                clock_left -= 1
+            if clock_left == 0:
+                clock_at = 0.0
         present = usb_partitions()
         mounted = _mounts()
         for dev in present:

@@ -411,7 +411,13 @@ func sshUpload(c *ssh.Client, k *kitData, wifi WifiForm, progress func(int64)) e
 				return err
 			}
 			if name == wifiFile {
-				b = fillWifi(b, wifi)
+				// This one robot is being set up by name: its 사용자 is taken even when it had another
+				// (a USB stick's is not: usb_setup.py apply_wifi).
+				var more map[string]string
+				if strings.TrimSpace(wifi.Label) != "" {
+					more = map[string]string{"번호바꾸기": "예"}
+				}
+				b = fillWifiWith(b, wifi, more)
 			}
 			if err := tw.WriteHeader(&tar.Header{Name: kitFolder + "/" + name, Mode: 0o644, Size: int64(len(b)), ModTime: time.Now(), Typeflag: tar.TypeReg}); err != nil {
 				return err

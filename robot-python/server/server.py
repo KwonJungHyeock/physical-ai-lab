@@ -1189,6 +1189,7 @@ button.ghost{background:#1d2229;margin-top:8px}
 <button id="go">이 와이파이에 연결</button><button class="ghost" id="again">다시 찾기</button>
 <p id="msg"></p>
 <p>연결되면 이 로봇 와이파이(EDUINO-…)는 꺼지고 이 화면도 끊겨요. PC를 학교 와이파이에 다시 붙이세요.</p>
+<p>비밀번호가 틀렸거나 그 와이파이가 없으면 1~2분 뒤 로봇 와이파이(EDUINO-…)가 다시 켜져요. 그때 다시 붙어서 한 번 더 해 주세요.</p>
 </div>
 <script>
 var $=function(i){return document.getElementById(i)};
@@ -1441,7 +1442,28 @@ class Handler(SimpleHTTPRequestHandler):
         on this network (로봇 찾기 [움직여 확인] too). A plain form or text/plain POST from another web page needs no
         preflight and would otherwise drive the robot."""
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        return ctype == "application/json" and (self.same_origin() or self.remote_console())
+        if ctype != "application/json":
+            return False
+        if not self.headers.get("Origin"):
+            # (2026-12-03) No Origin: not a browser page (a browser sends it with every POST, its own page's too).
+            # Only a program on the robot itself (the USB service's nod, a test) — not any device on the Wi-Fi.
+            return self.from_robot()
+        return self.same_origin() or self.remote_console()
+
+    def from_robot(self):
+        """The request comes from the robot itself (127.0.0.1 / ::1)."""
+        try:
+            return ipaddress.ip_address(self.client_address[0].split("%")[0]).is_loopback
+        except ValueError:
+            return False
+
+    def on_robot_wifi(self):
+        """The request comes from a device joined to the robot's own Wi-Fi (10.42.0.x), or from the robot itself."""
+        try:
+            ip = ipaddress.ip_address(self.client_address[0].split("%")[0])
+        except ValueError:
+            return False
+        return ip.is_loopback or ip in ipaddress.ip_network(wifi.HOTSPOT_ADDR + "/24", strict=False)
 
     def end_headers(self):
         if self.command in ("GET", "HEAD") and not self.path.startswith("/api/"):
@@ -1651,6 +1673,17 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({"ok": err is None, "error": err}, 200 if err is None else 409)
             if route == "/api/wifi/connect":
                 err = WIFI.connect(body.get("ssid"), body.get("password") or "", on_done=lambda: refresh_identity(True))
+                if err == wifi.MAKER_NEEDS_ROOT:
+                    # (2026-12-03) This server is not root. From the robot's own Wi-Fi (the 와이파이 설정 화면) the
+                    # root USB service does the switch (wifi.leave_request); from the classroom network it stays
+                    # refused, so no device there can move the robot to another Wi-Fi.
+                    if self.on_robot_wifi():
+                        err = wifi.leave_request(body.get("ssid"), body.get("password") or "")
+                        if err is None:
+                            log(f"[Wi-Fi] 설정 화면의 요청을 USB 서비스에 넘겼어요: '{(body.get('ssid') or '').strip()}'")
+                    else:
+                        err = ("여기서는 Wi-Fi 를 바꿀 수 없어요. USB 의 wifi.txt 를 고쳐 로봇에 꽂거나, "
+                               "로봇 와이파이(EDUINO-…)에 붙어 http://10.42.0.1:8080/setup 에서 바꿔 주세요.")
                 return self.send_json({"ok": err is None, "error": err}, 200 if err is None else 409)
             if route == "/api/reconnect":
                 err = ROBOT.reconnect()

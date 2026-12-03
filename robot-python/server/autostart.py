@@ -64,8 +64,13 @@ def install(extra, script="server.py"):
         raise SystemExit("이 폴더에 화면 파일(static/console.html)이 없어요. robot_console.zip 을 푼 폴더에서 실행해 주세요.")
     user = os.environ.get("SUDO_USER") or "root"
     pwd.getpwnam(user)   # the user must exist
-    with open(UNIT, "w", encoding="utf-8") as f:
+    # Written whole or not at all (a power cut right after an install must not leave half a unit).
+    tmp = UNIT + ".new"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(unit_text(user, extra, script))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, UNIT)
     print(f"서비스 파일을 만들었어요: {UNIT} (사용자 {user}, 폴더 {HERE}, {script})")
     # A server started by hand holds port 8080 and the serial port: stop it first.
     for name in ("server.py", "agv_server.py"):

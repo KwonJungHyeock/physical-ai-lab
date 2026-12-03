@@ -105,6 +105,7 @@ func main() {
 
 	go func() {
 		if tool {
+			go adoptLeftoverLAN() // an install address left on a LAN port by an earlier run goes back when we end
 			// Opened from the practice web app's [로봇 연결] window: that page finds this program within a
 			// few seconds and shows the steps itself, so no second window. Otherwise our own page.
 			// (8 seconds: a page that polls every 1.5 s on a slow PC still gets here first)

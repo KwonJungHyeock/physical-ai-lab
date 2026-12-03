@@ -301,10 +301,9 @@ func checkWifi(w WifiForm) string {
 		if p != strings.TrimSpace(p) {
 			return "비밀번호 앞뒤에 빈칸이 있어요. 빈칸을 지워 주세요."
 		}
+		// The same as the robot takes (wifi.py connect): 8 ~ 63 characters, or none.
 		if n := utf8.RuneCountInString(p); n < 8 || n > 63 {
-			if !(len(p) == 64 && isHex(p)) {
-				return "Wi-Fi 비밀번호는 8~63자예요. 비밀번호가 없는 Wi-Fi 면 비워 두세요."
-			}
+			return "Wi-Fi 비밀번호는 8~63자예요. 비밀번호가 없는 Wi-Fi 면 비워 두세요."
 		}
 	}
 	if len(w.More) > moreWifi-1 {
@@ -334,22 +333,28 @@ func checkWifi(w WifiForm) string {
 	return ""
 }
 
-func isHex(s string) bool {
-	for _, r := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
-			return false
-		}
-	}
-	return true
-}
-
 // fillWifi: the kit's wifi.txt (comments, BOM, CRLF kept) with the three values put in.
 func fillWifi(template []byte, w WifiForm) []byte {
+	return fillWifiWith(template, w, nil)
+}
+
+// fillWifiWith: fillWifi and more lines (key → value), e.g. 번호바꾸기=예 for the one robot 새 로봇 설치 sets up.
+func fillWifiWith(template []byte, w WifiForm, more map[string]string) []byte {
 	bom := bytes.HasPrefix(template, []byte("\xef\xbb\xbf"))
 	text := strings.ReplaceAll(string(bytes.TrimPrefix(template, []byte("\xef\xbb\xbf"))), "\r\n", "\n")
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 	set := map[string]string{"와이파이": w.SSID, "비밀번호": w.Password, "사용자": strings.TrimSpace(w.Label)}
 	order := []string{"와이파이", "비밀번호", "사용자"}
+	// A classroom Wi-Fi is named: the robot keeps to it (연결방식=공유기) and never brings up its own Wi-Fi when the
+	// router is slow at power-on (21 robots with their own Wi-Fi on one channel). 끔 and an empty name: as the template says.
+	if s := strings.TrimSpace(w.SSID); s != "" && s != "끔" && s != "끄기" && !strings.EqualFold(s, "off") {
+		set["연결방식"] = "공유기"
+		order = append(order, "연결방식")
+	}
+	for k, v := range more {
+		set[k] = v
+		order = append(order, k)
+	}
 	// More networks: written when filled; the template's own (empty) lines for them are kept empty.
 	for n := 2; n <= moreWifi; n++ {
 		ssid, pass := "", ""

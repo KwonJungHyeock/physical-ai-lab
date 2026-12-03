@@ -755,8 +755,10 @@ def main():
                   and sorted(os.listdir(home)) == ["robot_console"], "the broken zip touched the robot")
             install.ZIP = good
             install.unpack(user)
+            # (2026-12-03) swapped in, the old console kept beside it as robot_console.prev (no moment without one)
             check(open(os.path.join(home, "robot_console", "usb_setup.py")).read().startswith("new")
-                  and sorted(os.listdir(home)) == ["robot_console"], os.listdir(home))
+                  and open(os.path.join(home, "robot_console.prev", "usb_setup.py")).read() == "old"
+                  and sorted(os.listdir(home)) == ["robot_console", "robot_console.prev"], os.listdir(home))
         finally:
             install.ZIP, install.subprocess.run, install.say = saved
 

@@ -2,8 +2,9 @@ package main
 
 // The LAN cable straight from this PC to a new robot: the robot's LAN port has the factory address
 // 192.168.127.10 (no DHCP), the PC's port has only a self-made 169.254.x.x one, so the two cannot talk.
-// For the first install this program gives the PC's port 192.168.127.2 for a while (lanprep_windows.go:
-// one "allow" window, then back to automatic when the install ends) — nothing to set by hand.
+// For the first install this program gives the PC's port 192.168.127.2 while it runs (lanprep_windows.go:
+// one "allow" window for all the robots of a session, back to automatic when this program ends): nothing
+// to set by hand.
 
 import (
 	"errors"
@@ -12,7 +13,8 @@ import (
 	"strings"
 )
 
-// prepareLAN: give this PC the robot-side address on the cabled port; release puts it back.
+// prepareLAN: give this PC the robot-side address on the cabled port; release is called after each robot
+// (on Windows it does nothing: the address is kept until this program ends, see lanprep_windows.go).
 // Set per platform (lanprep_windows.go, lanprep_other.go); a variable so tests can stand in.
 var prepareLAN func() (release func(), err error)
 
