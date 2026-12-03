@@ -107,7 +107,9 @@ func main() {
 		if tool {
 			// Opened from the practice web app's [로봇 연결] window: that page finds this program within a
 			// few seconds and shows the steps itself, so no second window. Otherwise our own page.
-			for i := 0; i < 12 && !webDriven.Load(); i++ {
+			// (8 seconds: a page that polls every 1.5 s on a slow PC still gets here first)
+			fmt.Println("  실습 웹 화면을 찾는 중이에요 (8초). 없으면 이 프로그램의 화면을 열어요.")
+			for i := 0; i < 27 && !webDriven.Load(); i++ {
 				time.Sleep(300 * time.Millisecond)
 			}
 			if webDriven.Load() {
