@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -64,6 +65,10 @@ var (
 func init() {
 	if p := os.Getenv("PAI_SETUP_PORT"); p != "" {
 		setupPort = p
+	}
+	// PAI_SETUP_HOST: where that pretend robot is (go run ./fakerobot), instead of the factory addresses.
+	if h := os.Getenv("PAI_SETUP_HOST"); h != "" {
+		setupHosts = []string{h}
 	}
 }
 
@@ -108,12 +113,43 @@ func setupUpdate(f func(j *SetupJob)) {
 	}
 }
 
+// webDriven: a practice web app's page has asked this program (its window shows the steps, ours stays shut).
+var webDriven atomic.Bool
+
+// webOrigins: the practice web apps that may drive the install (PAI_WEB_ORIGINS adds more, comma-separated).
+var webOrigins = []string{"https://physical-ai-robotarm-basic.vercel.app", "http://localhost:3460", "http://127.0.0.1:3460"}
+
+func webOrigin(o string) bool {
+	for _, a := range append(webOrigins, strings.Split(os.Getenv("PAI_WEB_ORIGINS"), ",")...) {
+		if a != "" && strings.TrimSpace(a) == o {
+			return true
+		}
+	}
+	return false
+}
+
 func setupHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := path.Clean("/" + r.URL.Path)
 		if p != setupAPI && !strings.HasPrefix(p, setupAPI+"/") {
 			next.ServeHTTP(w, r)
 			return
+		}
+		// The practice web app drives 새 로봇 설치 from its own [로봇 연결] window (one flow, no second
+		// window): its origin may ask, with the browser's local-network permission.
+		if o := r.Header.Get("Origin"); o != "" && webOrigin(o) {
+			webDriven.Store(true)
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", o)
+			h.Set("Vary", "Origin")
+			h.Set("Access-Control-Allow-Headers", "X-Physical-AI, Content-Type")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			h.Set("Access-Control-Allow-Private-Network", "true")
+			h.Set("Access-Control-Max-Age", "600")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		if !localRequest(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -456,7 +492,8 @@ func wifiStep(j *SetupJob) bool {
 		return false
 	}
 	for _, l := range j.Log {
-		if strings.Contains(l, "[4/4]") {
+		// The Wi-Fi step: [2/4] since the kit turns the hotspot off first, [4/4] in older kits.
+		if strings.Contains(l, "핫스팟 끄기") || strings.Contains(l, "[4/4]") {
 			return true
 		}
 	}

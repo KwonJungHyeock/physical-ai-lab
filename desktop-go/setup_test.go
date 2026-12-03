@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,11 @@ type fakeRobot struct {
 }
 
 func startFakeRobot(t *testing.T, user, pass, bin string) *fakeRobot {
+	if runtime.GOOS == "windows" {
+		// The pretend robot runs the tool's commands with sh, sudo and tar as a Linux robot would:
+		// on Windows try the whole flow with `go run ./fakerobot` instead (see fakerobot/main.go).
+		t.Skip("needs a POSIX shell")
+	}
 	t.Helper()
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	signer, err := ssh.NewSignerFromKey(key)

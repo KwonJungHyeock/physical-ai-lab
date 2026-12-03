@@ -104,7 +104,20 @@ func main() {
 	}
 
 	go func() {
-		time.Sleep(300 * time.Millisecond)
+		if tool {
+			// Opened from the practice web app's [로봇 연결] window: that page finds this program within a
+			// few seconds and shows the steps itself, so no second window. Otherwise our own page.
+			for i := 0; i < 12 && !webDriven.Load(); i++ {
+				time.Sleep(300 * time.Millisecond)
+			}
+			if webDriven.Load() {
+				fmt.Println()
+				fmt.Println("  실습 웹 화면의 [로봇 연결] 창으로 돌아가세요: 거기서 설치가 이어져요.")
+				return
+			}
+		} else {
+			time.Sleep(300 * time.Millisecond)
+		}
 		openApp(url)
 	}()
 	// The USB maker (usbkit.go) and 새 로봇 설치 (setup.go): on 127.0.0.1 only.
