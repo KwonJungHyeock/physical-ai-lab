@@ -1361,6 +1361,10 @@ class Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # An idle kept-alive connection is closed after this long (each one holds a thread).
     timeout = 30
+    # No Nagle: the headers and the body went out as two writes, and the second waited for the PC's delayed
+    # ACK (about 40 ms per /api/state over Wi-Fi, measured 2026-12-03: p50 47 ms with a 6 ms ping). With 30
+    # consoles polling several times a second that delay is most of each poll. (socketserver sets TCP_NODELAY.)
+    disable_nagle_algorithm = True
     extensions_map = {
         **SimpleHTTPRequestHandler.extensions_map,
         ".glb": "model/gltf-binary", ".wasm": "application/wasm", ".js": "text/javascript",
@@ -1446,6 +1450,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "public, max-age=31536000, immutable" if self.path.startswith(LONG_CACHE) else "no-cache")
         super().end_headers()
 
+    def end_headers_with(self, body):
+        """end_headers() and the body in one write: the blank line that ends the headers, then the body."""
+        self._headers_buffer.append(b"\r\n" + body)
+        self.flush_headers()
+
     def send_json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
@@ -1453,8 +1462,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        # Headers and body in one write (one packet for a small reply).
+        self.end_headers_with(body)
 
     def console(self):
         """(id, name) of the console sending this request (Owner)."""
