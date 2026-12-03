@@ -106,7 +106,10 @@ GRIP_SETTLE_S = 3.0    # how long the fingers may take to stop
 # 2026-12-02: 40 for the 30 mm blocks of the 세종 kit (60 left the empty gripper about 3 cm open, which read as
 # "it does not close", and gave a 30 mm block only a few steps of squeeze). Speed and easing off are unchanged,
 # so the fingers still stop on the object and then hold GRIP_SQUEEZE tighter.
-GRIP_CLOSE = 40
+# 2026-12-03: 5. The empty gripper still stopped at 41 (about 17 mm open) and the console's gripper, drawn fully
+# closed, jumped back open to match it. A block stops the fingers long before 5 (a 30 mm block near 70), so
+# gripping is unchanged; only an empty close now goes (nearly) all the way, still slowly, then eases off.
+GRIP_CLOSE = 5
 GRIP_CLOSE_SPEED = 30
 # When each joint was last zero-calibrated from the console. Kept in the home folder,
 # not next to the server, so unpacking a new robot_console.zip keeps it.
@@ -1760,7 +1763,7 @@ def main():
     ap.add_argument("--grip-squeeze", type=int, default=GRIP_SQUEEZE,
                     help="그리퍼가 멈춘 자리보다 이만큼(0~100 단위) 더 조여 버팀 (기본 5, 음수 = 힘 빼기 끔)")
     ap.add_argument("--grip-close", type=int, default=GRIP_CLOSE,
-                    help="[닫기] 때 그리퍼를 이 자리(0~100)까지만 닫음 (기본 40 쪽으로 천천히 닫다가 물건에 멈추면 그 자리보다 --grip-squeeze 만큼 더 조여 버팀, 0 = 끝까지)")
+                    help="[닫기] 때 그리퍼를 이 자리(0~100)까지만 닫음 (기본 5 쪽으로 천천히 닫다가 물건에 멈추면 그 자리보다 --grip-squeeze 만큼 더 조여 버팀, 0 = 끝까지)")
     ap.add_argument("--no-registry", action="store_true", help="플랫폼에 이 로봇을 알리지 않음 (같은 학교 PC의 자동 찾기도 꺼짐)")
     ap.add_argument("--deadman", type=float, default=DEADMAN_S, help="화면 연결이 이만큼(초) 끊기면 실행 중인 로봇을 멈춤 (0 = 끔)")
     args = ap.parse_args()
