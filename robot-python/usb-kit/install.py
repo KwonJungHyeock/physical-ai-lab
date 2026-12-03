@@ -6,14 +6,14 @@
 
 Everything a robot needs for class, from the stick it runs from:
   1. unpacks robot_console.zip into the robot user's ~/robot_console
-  2. makes the console server start at power-on (autostart.py; arm or myAGV, found out here)
-  3. installs the `eduino-usb` service: from now on a stick with a new eduino/wifi.txt
-     is applied as soon as it is plugged in, and a newer signed kit updates
-     ~/robot_console by itself (usb_setup.py, kit_update.py)
-  4. turns the robot's own hotspot off for good (it held the Wi-Fi chip, so the
+  2. FIRST turns the robot's own hotspot off for good (it held the Wi-Fi chip, so the
      classroom Wi-Fi could not get it; wifi.py retire_hotspot), then applies this
      stick's wifi.txt right away and writes the result (robot ID, address,
      console version) next to it: eduino/result-<robot name>.txt
+  3. makes the console server start at power-on (autostart.py; arm or myAGV, found out here)
+  4. installs the `eduino-usb` service: from now on a stick with a new eduino/wifi.txt
+     is applied as soon as it is plugged in, and a newer signed kit updates
+     ~/robot_console by itself (usb_setup.py, kit_update.py)
 
 The zip's robot_console/VERSION stays in ~/robot_console/VERSION: the version the
 robot runs, which the eduino-usb service compares with the kit on a stick.
@@ -201,25 +201,9 @@ def main(argv):
     dest = unpack(user)
     check_pymycobot()
 
-    step(2, "전원을 켜면 콘솔 서버가 저절로 켜지게")
-    if not kind:
-        kind = ask_kind()
-    say(f"  로봇: {'로봇팔 myCobot (server.py)' if kind == 'arm' else '이동 로봇 myAGV (agv_server.py)'}")
-    env = {**os.environ, "SUDO_USER": user.pw_name}
-    auto = [sys.executable, os.path.join(dest, "autostart.py")] + (["--agv"] if kind == "agv" else [])
-    if subprocess.run(auto, cwd=dest, env=env).returncode != 0:
-        raise SystemExit("자동 시작 설치에 실패했어요 (위 메시지 참고).")
-
-    step(3, "USB 로 Wi-Fi 바꾸기·업데이트 (앞으로는 USB 를 꽂기만)")
-    with open(USB_UNIT, "w", encoding="utf-8") as f:
-        f.write(usb_unit(dest))
-    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    subprocess.run(["systemctl", "enable", "eduino-usb.service"], capture_output=True)
-    # started after step 4, so the service does not join in while this stick is being applied
-    subprocess.run(["systemctl", "stop", "eduino-usb.service"], capture_output=True)
-    say("  설치했어요: eduino-usb (USB 를 꽂으면 새 키트로 업데이트하고 eduino/wifi.txt 를 읽어 연결)")
-
-    step(4, "로봇 핫스팟 끄기 · 교실 Wi-Fi 연결")
+    # 2026-12-03: hotspot off and the classroom Wi-Fi first, before anything else can stop the install:
+    # a new robot is on the network (and in the platform list) as early as possible.
+    step(2, "로봇 핫스팟 끄기 · 교실 Wi-Fi 연결 (먼저)")
     sys.path.insert(0, dest)
     sys.dont_write_bytecode = True                # no root-owned __pycache__ in the user's folder
     import wifi as robot_wifi                     # the copy just unpacked
@@ -237,6 +221,24 @@ def main(argv):
         # (no Wi-Fi name: the 연결 방식 still applies — 자동 / 로봇와이파이 turn on the robot's own Wi-Fi)
         say(f"  '{ssid}' 에 연결해요." if ssid else "  wifi.txt 의 연결 방식대로 맞춰요 (교실 Wi-Fi 이름 없음 → 로봇 Wi-Fi).")
         ok, _ = usb_setup.apply(MOUNT)
+    step(3, "전원을 켜면 콘솔 서버가 저절로 켜지게")
+    if not kind:
+        kind = ask_kind()
+    say(f"  로봇: {'로봇팔 myCobot (server.py)' if kind == 'arm' else '이동 로봇 myAGV (agv_server.py)'}")
+    env = {**os.environ, "SUDO_USER": user.pw_name}
+    auto = [sys.executable, os.path.join(dest, "autostart.py")] + (["--agv"] if kind == "agv" else [])
+    if subprocess.run(auto, cwd=dest, env=env).returncode != 0:
+        raise SystemExit("자동 시작 설치에 실패했어요 (위 메시지 참고).")
+
+    step(4, "USB 로 Wi-Fi 바꾸기·업데이트 (앞으로는 USB 를 꽂기만)")
+    with open(USB_UNIT, "w", encoding="utf-8") as f:
+        f.write(usb_unit(dest))
+    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    subprocess.run(["systemctl", "enable", "eduino-usb.service"], capture_output=True)
+    # (the stick was applied in step 2; started at the end)
+    subprocess.run(["systemctl", "stop", "eduino-usb.service"], capture_output=True)
+    say("  설치했어요: eduino-usb (USB 를 꽂으면 새 키트로 업데이트하고 eduino/wifi.txt 를 읽어 연결)")
+
     subprocess.run(["systemctl", "start", "eduino-usb.service"], capture_output=True)
 
     say("\n끝났어요." if ok else "\n설치는 끝났지만 Wi-Fi 연결은 실패했어요 (위 메시지와 USB 의 결과 파일 참고).")
